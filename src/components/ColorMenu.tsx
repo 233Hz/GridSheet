@@ -161,7 +161,7 @@ export function ColorMenu({ kind, color, onPick }: ColorMenuProps) {
                 <label className="color-custom" title="自定义颜色">
                   <input
                     type="color"
-                    value={/^#[0-9a-fA-F]{6}$/.test(color ?? '') ? (color as string) : '#4472c4'}
+                    value={/^#[0-9a-fA-F]{6}$/.test(color ?? '') ? (color as string) : '#111111'}
                     onChange={(event) => pick(event.target.value)}
                   />
                   自定义…

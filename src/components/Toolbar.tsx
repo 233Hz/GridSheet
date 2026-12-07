@@ -26,6 +26,7 @@ import {
 import type { NumberFormatId } from '../core/types'
 import { getModel, useEditorStore } from '../store/editorStore'
 import { Dropdown, MenuItem, MenuSeparator, ToolButton } from './ui'
+import { LinkMenu } from './LinkMenu'
 import { ColorMenu } from './ColorMenu'
 
 const FONT_SIZES = [10, 11, 12, 13, 14, 16, 18, 20, 24, 28, 32, 36]
@@ -212,6 +213,7 @@ export function Toolbar() {
         >
           <GitCompare size={16} />
         </ToolButton>
+        <LinkMenu />
       </div>
       <div className="tb-divider" />
       <div className="tb-group">

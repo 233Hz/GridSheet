@@ -1,7 +1,7 @@
 import { strToU8, strFromU8, gzipSync, gunzipSync } from 'fflate'
-import type { Cell, CellStyle, Range } from './types'
+import type { Cell, CellStyle, Range, SheetLink } from './types'
 import { keyCol, keyRow } from './types'
-import { Workbook } from './workbook'
+import { Workbook, nextLinkId } from './workbook'
 
 export interface SerializedSheet {
   name: string
@@ -14,12 +14,26 @@ export interface SerializedSheet {
   rowHeights: Array<[number, number]>
 }
 
+export interface SerializedLinkSide {
+  sheet: string
+  col: number
+  r1: number
+  r2: number
+}
+
+export interface SerializedLink {
+  a: SerializedLinkSide
+  b: SerializedLinkSide
+}
+
 export interface SerializedDoc {
   version: 1
   savedAt: number
   activeSheetIndex: number
   styles: CellStyle[]
   sheets: SerializedSheet[]
+  /** 追加字段：旧版本存档没有此项 */
+  links?: SerializedLink[]
 }
 
 export function serializeWorkbook(workbook: Workbook, activeSheetId: string): SerializedDoc {
@@ -51,6 +65,17 @@ export function serializeWorkbook(workbook: Workbook, activeSheetId: string): Se
     activeSheetIndex: Math.max(0, workbook.sheets.findIndex((s) => s.id === activeSheetId)),
     styles: workbook.styles.toJSON(),
     sheets,
+    links: workbook.links.flatMap((link) => {
+      const a = workbook.sheetById(link.a.sheetId)
+      const b = workbook.sheetById(link.b.sheetId)
+      if (!a || !b) return []
+      return [
+        {
+          a: { sheet: a.name, col: link.a.col, r1: link.a.r1, r2: link.a.r2 },
+          b: { sheet: b.name, col: link.b.col, r1: link.b.r1, r2: link.b.r2 },
+        },
+      ]
+    }),
   }
 }
 
@@ -82,6 +107,29 @@ export function workbookFromDoc(doc: SerializedDoc): Workbook {
     if (data.rowHeights?.length) sheet.rowAxis.load(data.rowHeights)
   }
   if (!workbook.sheets.length) workbook.addSheet()
+
+  const byName = new Map(workbook.sheets.map((sheet) => [sheet.name, sheet.id]))
+  for (const link of doc.links ?? []) {
+    const a = byName.get(link.a?.sheet)
+    const b = byName.get(link.b?.sheet)
+    if (!a || !b) continue
+    const restored: SheetLink = {
+      id: nextLinkId(),
+      a: {
+        sheetId: a,
+        col: Math.max(0, link.a.col),
+        r1: Math.max(0, Math.min(link.a.r1, link.a.r2)),
+        r2: Math.max(0, Math.max(link.a.r1, link.a.r2)),
+      },
+      b: {
+        sheetId: b,
+        col: Math.max(0, link.b.col),
+        r1: Math.max(0, Math.min(link.b.r1, link.b.r2)),
+        r2: Math.max(0, Math.max(link.b.r1, link.b.r2)),
+      },
+    }
+    workbook.links.push(restored)
+  }
   return workbook
 }
 

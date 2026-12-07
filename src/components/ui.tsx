@@ -191,7 +191,7 @@ interface ColorButtonProps {
 }
 
 export function ColorButton({ title, color, icon, onChange }: ColorButtonProps) {
-  const safe = /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#1f2937'
+  const safe = /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#111111'
   return (
     <label className="tb-btn color-btn" title={title}>
       <span className="color-icon">{icon}</span>

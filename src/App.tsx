@@ -9,6 +9,8 @@ import { FindDialog } from './components/FindDialog'
 import { ContextMenu } from './components/ContextMenu'
 import { FilterMenu } from './components/FilterMenu'
 import { CompareDialog } from './components/CompareDialog'
+import { ImportDialog } from './components/ImportDialog'
+import { RelationBar } from './components/RelationBar'
 import { useEditorStore } from './store/editorStore'
 
 export default function App() {
@@ -32,13 +34,19 @@ export default function App() {
       onDragOver={(event) => event.preventDefault()}
       onDrop={(event) => {
         event.preventDefault()
-        const file = event.dataTransfer.files?.[0]
-        if (!file) return
+        const files = Array.from(event.dataTransfer.files ?? [])
+        if (!files.length) return
         const store = useEditorStore.getState()
+        if (store.importDialog) return
+        if (files.every((file) => /\.csv$/i.test(file.name))) {
+          store.openCsvFiles(files)
+          return
+        }
+        const file = files[0]
         if (/\.(xlsx|xlsm|xls)$/i.test(file.name)) {
           void file.arrayBuffer().then((buffer) => store.openXlsxBuffer(buffer, file.name))
         } else if (/\.csv$/i.test(file.name)) {
-          void file.text().then((text) => store.importCsvText(text, file.name))
+          store.openCsvFiles([file])
         } else {
           store.notify('仅支持 .xlsx / .csv 文件')
         }
@@ -53,6 +61,8 @@ export default function App() {
       <FindDialog />
       <FilterMenu />
       <CompareDialog />
+      <ImportDialog />
+      <RelationBar />
       <ContextMenu />
       {toast ? (
         <div className="toast" key={toast.id}>

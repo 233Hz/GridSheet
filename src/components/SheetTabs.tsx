@@ -3,7 +3,7 @@ import { Plus, X } from 'lucide-react'
 import { getModel, useEditorStore } from '../store/editorStore'
 import { cx } from './ui'
 
-const TAB_COLORS = ['#4f46e5', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#a855f7']
+const TAB_COLORS = ['#111111', '#444444', '#666666', '#999999', '#cccccc', '#e5e5e5']
 
 export function SheetTabs() {
   useEditorStore((state) => state.rev)

@@ -1,12 +1,13 @@
 import type { GridRenderer } from '../render/renderer'
 import { getModel, isClipboardFallbackActive, useEditorStore } from '../store/editorStore'
-import { MAX_COLS, MAX_ROWS, clamp, normRange, singleCellRange } from '../core/types'
+import { MAX_COLS, MAX_ROWS, cellLabel, clamp, normRange, rangeLabel, singleCellRange } from '../core/types'
 import type { Pos, Range } from '../core/types'
 
 type DragState =
   | { kind: 'select'; pointerId: number }
   | { kind: 'fill'; pointerId: number; source: Range; preview: Range | null }
   | { kind: 'paint'; pointerId: number; anchor: Pos }
+  | { kind: 'formulaPoint'; pointerId: number; anchor: Pos }
   | { kind: 'colSelect'; pointerId: number; anchor: number }
   | { kind: 'rowSelect'; pointerId: number; anchor: number }
   | {
@@ -58,7 +59,19 @@ export class EditorInteractions {
     const onDblClick = (e: MouseEvent) => this.handleDoubleClick(e)
     const onWheel = (e: WheelEvent) => this.handleWheel(e)
     const onContext = (e: MouseEvent) => this.handleContextMenu(e)
-    const onKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e)
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (this.renderer.altDown !== e.altKey) {
+        this.renderer.altDown = e.altKey
+        this.renderer.requestDraw()
+      }
+      this.handleKeyDown(e)
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (this.renderer.altDown !== e.altKey) {
+        this.renderer.altDown = e.altKey
+        this.renderer.requestDraw()
+      }
+    }
     const onCopy = (e: ClipboardEvent) => {
       if (isClipboardFallbackActive()) return
       if (isEditableTarget(e.target)) return
@@ -80,6 +93,16 @@ export class EditorInteractions {
     }
     const onBlur = () => {
       this.drag = null
+      if (this.renderer.altDown) {
+        this.renderer.altDown = false
+        this.renderer.requestDraw()
+      }
+    }
+    const onPointerLeave = () => {
+      this.canvas.style.cursor = 'default'
+      if (!this.renderer.hoverCell) return
+      this.renderer.hoverCell = null
+      if (this.renderer.altDown) this.renderer.requestDraw()
     }
 
     this.canvas.addEventListener('pointerdown', onPointerDown)
@@ -90,7 +113,9 @@ export class EditorInteractions {
     this.canvas.addEventListener('wheel', onWheel, { passive: false })
     this.canvas.addEventListener('contextmenu', onContext)
     this.canvas.addEventListener('blur', onBlur)
+    this.canvas.addEventListener('pointerleave', onPointerLeave)
     window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
     window.addEventListener('copy', onCopy)
     window.addEventListener('cut', onCut)
     window.addEventListener('paste', onPaste)
@@ -104,7 +129,9 @@ export class EditorInteractions {
       () => this.canvas.removeEventListener('wheel', onWheel),
       () => this.canvas.removeEventListener('contextmenu', onContext),
       () => this.canvas.removeEventListener('blur', onBlur),
+      () => this.canvas.removeEventListener('pointerleave', onPointerLeave),
       () => window.removeEventListener('keydown', onKeyDown),
+      () => window.removeEventListener('keyup', onKeyUp),
       () => window.removeEventListener('copy', onCopy),
       () => window.removeEventListener('cut', onCut),
       () => window.removeEventListener('paste', onPaste),
@@ -129,6 +156,23 @@ export class EditorInteractions {
     const model = getModel()
     const { x, y } = this.local(e)
     store.closeContextMenu()
+
+    // 编辑公式时，点击/拖选单元格插入引用，而不是提交编辑
+    const editingFormula = Boolean(store.edit && store.edit.value.trimStart().startsWith('='))
+    if (editingFormula) {
+      const hit = this.renderer.hitTest(x, y)
+      if (hit.kind === 'body') {
+        const pos = model.normalizePos(hit.r, hit.c)
+        this.drag = { kind: 'formulaPoint', pointerId: e.pointerId, anchor: pos }
+        this.renderer.pointRange = singleCellRange(pos.r, pos.c)
+        store.setEditPointing(true)
+        this.canvas.setPointerCapture(e.pointerId)
+        this.renderer.requestDraw()
+        e.preventDefault()
+        return
+      }
+    }
+
     this.canvas.focus()
 
     if (store.edit) store.commitEdit('none')
@@ -239,6 +283,10 @@ export class EditorInteractions {
       }
       case 'body': {
         const pos = model.normalizePos(hit.r, hit.c)
+        if (e.altKey && store.navigateLink(pos.r, pos.c)) {
+          e.preventDefault()
+          break
+        }
         if (e.shiftKey) {
           model.setSelection(pos.r, pos.c, { extend: true })
         } else if (e.ctrlKey || e.metaKey) {
@@ -260,6 +308,10 @@ export class EditorInteractions {
     const { x, y } = this.local(e)
     const store = useEditorStore.getState()
     const model = getModel()
+    if (this.renderer.altDown !== e.altKey) {
+      this.renderer.altDown = e.altKey
+      this.renderer.requestDraw()
+    }
 
     if (!this.drag) {
       if (store.formatPainter) {
@@ -282,10 +334,24 @@ export class EditorInteractions {
         const hit = this.renderer.hitTest(x, y)
         this.renderer.hoverResize = null
         if (hit.kind === 'body') {
+          const prevCell = this.renderer.hoverCell
           this.renderer.hoverCell = { r: hit.r, c: hit.c }
-          this.canvas.style.cursor = this.renderer.fillHandleAt(x, y) ? 'crosshair' : 'cell'
+          if (
+            this.renderer.altDown &&
+            (!prevCell || prevCell.r !== hit.r || prevCell.c !== hit.c)
+          ) {
+            this.renderer.requestDraw()
+          }
+          const linked = e.altKey && model.hasLinkAt(model.activeSheetId, hit.r, hit.c)
+          this.canvas.style.cursor = linked
+            ? 'pointer'
+            : this.renderer.fillHandleAt(x, y)
+              ? 'crosshair'
+              : 'cell'
         } else {
+          const hadCell = this.renderer.hoverCell !== null
           this.renderer.hoverCell = null
+          if (hadCell && this.renderer.altDown) this.renderer.requestDraw()
           this.canvas.style.cursor = hit.kind === 'colHeader' || hit.kind === 'rowHeader' ? 'default' : 'default'
         }
       }
@@ -300,6 +366,22 @@ export class EditorInteractions {
         const c = this.renderer.colAt(x)
         if (r !== null && c !== null) {
           model.setSelection(r, c, { extend: true })
+        }
+        break
+      }
+      case 'formulaPoint': {
+        this.autoScroll(x, y)
+        const r = this.renderer.rowAt(y)
+        const c = this.renderer.colAt(x)
+        if (r !== null && c !== null) {
+          const pos = model.normalizePos(r, c)
+          this.renderer.pointRange = normRange(
+            this.drag.anchor.r,
+            this.drag.anchor.c,
+            pos.r,
+            pos.c,
+          )
+          this.renderer.requestDraw()
         }
         break
       }
@@ -408,6 +490,17 @@ export class EditorInteractions {
     } else if (drag.kind === 'rowResize') {
       this.renderer.resizeGuide = null
       store.setRowHeight(drag.row, drag.size)
+    } else if (drag.kind === 'formulaPoint') {
+      const range = this.renderer.pointRange
+      this.renderer.pointRange = null
+      store.setEditPointing(false)
+      if (range && e.type !== 'pointercancel') {
+        const ref =
+          range.r1 === range.r2 && range.c1 === range.c2
+            ? cellLabel(range.r1, range.c1)
+            : rangeLabel(range)
+        store.insertReference(ref)
+      }
     }
     this.renderer.requestDraw()
   }
@@ -454,6 +547,7 @@ export class EditorInteractions {
     }
     const hit = this.renderer.hitTest(x, y)
     if (hit.kind === 'body') {
+      if (useEditorStore.getState().edit) return
       store.startEdit(hit.r, hit.c)
     }
   }
@@ -528,6 +622,7 @@ export class EditorInteractions {
       if (store.contextMenu) store.closeContextMenu()
       else if (store.filterMenu) store.closeFilterMenu()
       else if (store.compare) store.closeCompare()
+      else if (store.importDialog) store.closeImportDialog()
       else if (store.find.open) store.closeFind()
       else if (store.formatPainter) store.toggleFormatPainter()
       else if (model.cutRange) {
@@ -535,6 +630,15 @@ export class EditorInteractions {
         this.renderer.requestDraw()
       }
       e.preventDefault()
+      return
+    }
+
+    if (store.importDialog) return
+
+    if (e.altKey && e.key === 'ArrowLeft') {
+      // Alt+← 专属“返回上一跳”，同时阻止浏览器后退
+      e.preventDefault()
+      store.navigateLinkBack()
       return
     }
 

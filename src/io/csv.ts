@@ -26,10 +26,10 @@ export function exportCSV(model: EditorModel): string {
 }
 
 /** 导入 CSV 文本（自动识别数字、日期、公式） */
-export function importCSV(text: string): Workbook {
+export function importCSV(text: string, sheetName = 'CSV 导入'): Workbook {
   const rows = parseDelimited(text, ',')
   const workbook = new WorkbookClass(false)
-  const sheet = workbook.addSheet('CSV 导入')
+  const sheet = workbook.addSheet(sheetName)
   for (let r = 0; r < rows.length; r++) {
     const row = rows[r]
     for (let c = 0; c < row.length; c++) {

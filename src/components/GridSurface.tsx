@@ -57,6 +57,10 @@ export function GridSurface() {
               { r: state.compare!.b.r1 + diff.r, c: state.compare!.b.c1 + diff.c },
             ])
           : []
+      renderer.linkRanges = model.workbook.links
+        .flatMap((link) => [link.a, link.b])
+        .filter((side) => side.sheetId === model.activeSheetId)
+        .map((side) => ({ r1: side.r1, c1: side.col, r2: side.r2, c2: side.col }))
       renderer.clampScroll()
       renderer.requestDraw()
     })

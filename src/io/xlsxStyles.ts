@@ -254,7 +254,14 @@ function buildStyles(xml: string): CellStyle[] {
       if (font.underline) style.underline = true
       if (font.strike) style.strike = true
       if (font.size && font.size !== 11) style.fontSize = font.size
-      if (font.color && font.color !== '#000000' && font.color !== '#1F2937') style.color = font.color
+      if (
+        font.color &&
+        font.color !== '#000000' &&
+        font.color !== '#111111' &&
+        font.color !== '#1F2937'
+      ) {
+        style.color = font.color
+      }
       // 忽略 Calibri 等默认字体，跟随应用字体
     }
     const bg = fills[xf.fillId]

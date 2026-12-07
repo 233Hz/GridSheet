@@ -3,6 +3,8 @@ import type { RawCellContent } from 'hyperformula'
 import type { Cell, CellValue } from '../core/types'
 import { MAX_COLS, MAX_ROWS } from '../core/types'
 import type { Sheet } from './sheet'
+import { buildFormulaFunctions } from './formulaSuggest'
+import type { FormulaFunction } from './formulaSuggest'
 
 export interface ComputedCell {
   value: CellValue
@@ -26,6 +28,7 @@ export class FormulaEngine {
   private dirty = new Set<string>()
   private cache = new Map<number, ComputedCell>()
   private cacheSheet = -1
+  private functionList: FormulaFunction[] | null = null
 
   constructor() {
     this.hf = HyperFormula.buildEmpty({
@@ -35,6 +38,12 @@ export class FormulaEngine {
       precisionRounding: 10,
       smartRounding: true,
     })
+  }
+
+  /** 函数补全列表（首次使用时构建并缓存） */
+  functions(): FormulaFunction[] {
+    if (!this.functionList) this.functionList = buildFormulaFunctions(this.hf)
+    return this.functionList
   }
 
   hasSheet(sheet: Sheet): boolean {

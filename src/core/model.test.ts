@@ -147,3 +147,63 @@ describe('选区与统计', () => {
     expect(model.selection.active).toEqual({ r: 1, c: 1 })
   })
 })
+
+describe('关联字段跳转', () => {
+  function setupLink() {
+    const workbook = new Workbook(false)
+    const orders = workbook.addSheet('订单')
+    const customers = workbook.addSheet('客户')
+    orders.setRaw(0, 0, { v: 'A001' })
+    orders.setRaw(1, 0, { v: 'A002' })
+    orders.setRaw(2, 0, { v: ' A003 ' })
+    customers.setRaw(0, 0, { v: 'A001' })
+    customers.setRaw(1, 0, { v: 'A001' })
+    customers.setRaw(2, 0, { v: ' A003 ' })
+    customers.setRaw(3, 0, { v: 'A002' })
+    const model = new EditorModel(workbook)
+    const link = model.addLink(
+      { sheetId: orders.id, col: 0, r1: 0, r2: 2 },
+      { sheetId: customers.id, col: 0, r1: 0, r2: 3 },
+    )
+    return { workbook, orders, customers, model, link }
+  }
+
+  it('按显示值双向查找，并返回全部匹配行', () => {
+    const { orders, customers, model, link } = setupLink()
+    expect(link.id).toBeTruthy()
+    expect(model.hasLinkAt(orders.id, 1, 0)).toBe(true)
+    expect(model.hasLinkAt(orders.id, 3, 0)).toBe(false)
+
+    const forward = model.lookupLinks(orders.id, 0, 0)
+    expect(forward).toHaveLength(1)
+    expect(forward[0].targetSheetId).toBe(customers.id)
+    expect(forward[0].cells).toEqual([
+      { r: 0, c: 0 },
+      { r: 1, c: 0 },
+    ])
+
+    const backward = model.lookupLinks(customers.id, 3, 0)
+    expect(backward[0].targetSheetId).toBe(orders.id)
+    expect(backward[0].cells).toEqual([{ r: 1, c: 0 }])
+
+    // 首尾空格会被忽略
+    expect(model.lookupLinks(orders.id, 2, 0)[0].cells).toEqual([{ r: 2, c: 0 }])
+    // 空值不建立关联
+    expect(model.lookupLinks(orders.id, 9, 0)).toEqual([])
+  })
+
+  it('编辑关键列后索引自动失效', () => {
+    const { orders, customers, model } = setupLink()
+    expect(model.lookupLinks(orders.id, 1, 0)[0].cells).toHaveLength(1)
+    model.setCellInput(customers, 3, 0, 'A009')
+    expect(model.lookupLinks(orders.id, 1, 0)).toEqual([])
+    expect(model.lookupLinks(orders.id, 0, 0)[0].cells).toHaveLength(2)
+  })
+
+  it('删除工作表时清理关联', () => {
+    const { workbook, customers, model } = setupLink()
+    expect(workbook.links).toHaveLength(1)
+    model.removeSheet(customers.id)
+    expect(workbook.links).toHaveLength(0)
+  })
+})

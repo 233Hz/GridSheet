@@ -66,7 +66,7 @@ export function CompareDialog() {
       )}
 
       <div className="compare-footer">
-        <span>差异单元格已在表格中用红框标出</span>
+        <span>差异单元格已在表格中用深色边框标出</span>
         <button type="button" className="btn primary" onClick={() => store.closeCompare()}>
           关闭
         </button>

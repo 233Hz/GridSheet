@@ -37,6 +37,21 @@ export interface Selection {
   anchor: Pos
 }
 
+/** 关联字段的一侧：同一工作表中的某一列、若干行 */
+export interface LinkSide {
+  sheetId: string
+  col: number
+  r1: number
+  r2: number
+}
+
+/** 两张表之间按字段值建立的关联（双向跳转） */
+export interface SheetLink {
+  id: string
+  a: LinkSide
+  b: LinkSide
+}
+
 export type HAlign = 'left' | 'center' | 'right'
 export type VAlign = 'top' | 'middle' | 'bottom'
 export type BorderStyle = 'none' | 'thin' | 'medium' | 'thick' | 'dashed' | 'dotted'

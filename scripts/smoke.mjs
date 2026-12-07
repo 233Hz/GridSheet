@@ -79,31 +79,29 @@ try {
     throw new Error('公式计算失败：' + JSON.stringify(formula))
   }
 
-  // 缩放应围绕视口中心，避免视图跳动
+  // 缩放应保持左上角内容不跑出视口
   const zoomCheck = await page.evaluate(async () => {
     const renderer = window.__gridsheet.getRenderer()
-    const centerX = (52 + renderer.width) / 2
-    const centerY = (30 + renderer.height) / 2
-    const before = {
-      c: renderer.colAt(centerX),
-      r: renderer.rowAt(centerY),
-      x: renderer.colX(renderer.colAt(centerX) ?? 0),
-      y: renderer.rowY(renderer.rowAt(centerY) ?? 0),
+    const anchor = () => {
+      const left = 52 + renderer.freezeWidth + 1
+      const top = 30 + renderer.freezeHeight + 1
+      return { c: renderer.colAt(left), r: renderer.rowAt(top), scrollX: renderer.scrollX, scrollY: renderer.scrollY }
     }
+    const before = anchor()
     window.__gridsheet.store.getState().setZoom(1.5)
-    const after = {
-      zoom: renderer.zoom,
-      c: renderer.colAt(centerX),
-      r: renderer.rowAt(centerY),
-      x: renderer.colX(renderer.colAt(centerX) ?? 0),
-      y: renderer.rowY(renderer.rowAt(centerY) ?? 0),
-    }
+    const after = { ...anchor(), zoom: renderer.zoom }
     window.__gridsheet.store.getState().setZoom(1)
     return { before, after }
   })
   if (zoomCheck.after.zoom !== 1.5) throw new Error('缩放未生效')
-  if (Math.abs(zoomCheck.after.x - zoomCheck.before.x) > 2) {
-    throw new Error('缩放导致视图横向跳动：' + JSON.stringify(zoomCheck))
+  if (zoomCheck.after.c !== zoomCheck.before.c || zoomCheck.after.r !== zoomCheck.before.r) {
+    throw new Error('缩放后起始单元格改变：' + JSON.stringify(zoomCheck))
+  }
+  if (zoomCheck.before.scrollX === 0 && zoomCheck.after.scrollX !== 0) {
+    throw new Error('缩放让起始视图横向跳动：' + JSON.stringify(zoomCheck))
+  }
+  if (zoomCheck.before.scrollY === 0 && zoomCheck.after.scrollY !== 0) {
+    throw new Error('缩放让起始视图纵向跳动：' + JSON.stringify(zoomCheck))
   }
 
   // 查找：命中 B5「显示器」，且不应把视图滚到左上角
@@ -129,6 +127,74 @@ try {
   if (!downloaded || fs.statSync(downloaded).size < 1000) {
     throw new Error('xlsx 导出失败')
   }
+
+  // 重新导入导出的多表文件：应弹出工作表选择，只导入第一张
+  await page.locator('input[type=file]').first().setInputFiles(downloaded)
+  await page.waitForSelector('.import-dialog')
+  const boxes = page.locator('.import-dialog input[type=checkbox]')
+  if ((await boxes.count()) !== info.sheets.length) {
+    throw new Error('导入工作表数量与文件不符')
+  }
+  for (let i = 1; i < info.sheets.length; i++) await boxes.nth(i).uncheck()
+  await page.getByRole('button', { name: '导入所选工作表' }).click()
+  await page.waitForTimeout(600)
+  const importedSheets = await page.evaluate(() =>
+    window.__gridsheet.model.workbook.sheets.map((sheet) => sheet.name),
+  )
+  if (importedSheets.length !== 1 || importedSheets[0] !== info.sheets[0]) {
+    throw new Error('按表导入失败：' + JSON.stringify(importedSheets))
+  }
+
+  // 追加导入：重名工作表自动加后缀，原有数据保留
+  await page.locator('input[type=file]').first().setInputFiles(downloaded)
+  await page.waitForSelector('.import-dialog')
+  await page.getByRole('button', { name: '追加工作表', exact: true }).click()
+  await page.locator('.import-dialog input[type=checkbox]').nth(1).uncheck()
+  await page.getByRole('button', { name: '追加所选工作表' }).click()
+  await page.waitForTimeout(600)
+  const appended = await page.evaluate(() => ({
+    sheets: window.__gridsheet.model.workbook.sheets.map((sheet) => sheet.name),
+    title: window.__gridsheet.model.workbook.sheets[0].get(0, 0)?.v,
+  }))
+  if (appended.sheets.length !== 2 || appended.sheets[1] !== info.sheets[0] + ' (2)') {
+    throw new Error('追加工作表失败：' + JSON.stringify(appended))
+  }
+  if (appended.title !== info.title) throw new Error('追加后原工作表数据丢失')
+
+  // 关联字段：Alt+点击跳转，Alt+← 返回
+  const linked = await page.evaluate(() => {
+    const model = window.__gridsheet.model
+    const [a, b] = model.workbook.sheets
+    model.addLink(
+      { sheetId: a.id, col: 0, r1: 1, r2: 7 },
+      { sheetId: b.id, col: 0, r1: 1, r2: 7 },
+    )
+    return { a: a.name, b: b.name, links: model.workbook.links.length }
+  })
+  if (linked.links !== 1) throw new Error('关联创建失败')
+  await page.locator('.sheet-tab').first().click()
+  await page.waitForTimeout(300)
+  const linkPoint = await page.evaluate(() => {
+    const renderer = window.__gridsheet.getRenderer()
+    const rect = renderer.cellRect(3, 0)
+    const box = renderer.canvas.getBoundingClientRect()
+    return { x: box.left + rect.x + rect.w / 2, y: box.top + rect.y + rect.h / 2 }
+  })
+  await page.keyboard.down('Alt')
+  await page.mouse.click(linkPoint.x, linkPoint.y)
+  await page.keyboard.up('Alt')
+  await page.waitForTimeout(400)
+  const jumped = await page.evaluate(() => ({
+    active: window.__gridsheet.model.sheet.name,
+    history: window.__gridsheet.store.getState().linkHistory.length,
+  }))
+  if (jumped.active !== linked.b || jumped.history !== 1) {
+    throw new Error('Alt+点击跳转失败：' + JSON.stringify(jumped))
+  }
+  await page.keyboard.press('Alt+ArrowLeft')
+  await page.waitForTimeout(300)
+  const jumpedBack = await page.evaluate(() => window.__gridsheet.model.sheet.name)
+  if (jumpedBack !== linked.a) throw new Error('Alt+← 返回失败：' + jumpedBack)
 
   if (errors.length) throw new Error('页面错误：\n' + errors.join('\n'))
   if (screenshot) {

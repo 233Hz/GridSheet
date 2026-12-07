@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { cellLabel } from '../core/types'
-import { getModel, useEditorStore } from '../store/editorStore'
+import { getModel, onEditCaret, syncEditSelection, useEditorStore } from '../store/editorStore'
+import { FormulaSuggest, useFormulaAutocomplete } from './FormulaSuggest'
 
 export function FormulaBar() {
   const rev = useEditorStore((state) => state.rev)
@@ -11,8 +12,46 @@ export function FormulaBar() {
   const active = model.selection.active
   const label = cellLabel(active.r, active.c)
   const [nameDraft, setNameDraft] = useState(label)
+  const [caret, setCaret] = useState<number | null>(null)
   const nameRef = useRef<HTMLInputElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+
+  const acceptSuggestion = (next: string, nextCaret: number) => {
+    const current = useEditorStore.getState().edit
+    if (current) store.updateEdit(next)
+    else store.startEdit(active.r, active.c, next, 'formula-bar')
+    setCaret(nextCaret)
+    syncEditSelection(nextCaret)
+    requestAnimationFrame(() => {
+      const input = inputRef.current
+      if (!input) return
+      input.focus()
+      input.setSelectionRange(nextCaret, nextCaret)
+    })
+  }
+
+  useEffect(
+    () =>
+      onEditCaret((caret) => {
+        if (useEditorStore.getState().edit?.source !== 'formula-bar') return
+        setCaret(caret)
+        syncEditSelection(caret)
+        requestAnimationFrame(() => {
+          const input = inputRef.current
+          if (!input) return
+          input.focus()
+          input.setSelectionRange(caret, caret)
+        })
+      }),
+    [],
+  )
+
+  const autocomplete = useFormulaAutocomplete({
+    value: edit && edit.source === 'formula-bar' ? edit.value : '',
+    caret,
+    anchor: inputRef,
+    accept: acceptSuggestion,
+  })
 
   useEffect(() => {
     if (document.activeElement !== nameRef.current) setNameDraft(label)
@@ -67,16 +106,29 @@ export function FormulaBar() {
           const current = useEditorStore.getState().edit
           if (current) store.updateEdit(next)
           else store.startEdit(active.r, active.c, next, 'formula-bar')
+          setCaret(event.target.selectionStart)
+          syncEditSelection(event.target.selectionStart ?? 0, event.target.selectionEnd ?? 0)
+        }}
+        onSelect={(event) => {
+          setCaret(event.currentTarget.selectionStart)
+          syncEditSelection(
+            event.currentTarget.selectionStart ?? 0,
+            event.currentTarget.selectionEnd ?? 0,
+          )
         }}
         onFocus={() => {
           const current = useEditorStore.getState().edit
           if (!current) store.startEdit(active.r, active.c, undefined, 'formula-bar')
+          const caretNow = inputRef.current?.selectionStart ?? null
+          setCaret(caretNow)
+          if (caretNow !== null) syncEditSelection(caretNow)
         }}
         onBlur={() => {
           const current = useEditorStore.getState().edit
           if (current && current.source === 'formula-bar') store.commitEdit('none')
         }}
         onKeyDown={(event) => {
+          if (autocomplete.onKeyDown(event)) return
           if (event.key === 'Enter') {
             event.preventDefault()
             store.commitEdit(event.shiftKey ? 'up' : 'down')
@@ -90,8 +142,13 @@ export function FormulaBar() {
         }}
       />
       <span className="formula-hint">
-        {edit ? 'Enter 确认 · Esc 取消' : '支持 =SUM(A1:A10) 等 Excel 公式'}
+        {autocomplete.items.length
+          ? '↑↓ 选择 · Enter 插入 · Esc 关闭'
+          : edit
+            ? 'Enter 确认 · Esc 取消'
+            : '支持 =SUM(A1:A10) 等 Excel 公式'}
       </span>
+      <FormulaSuggest {...autocomplete} />
     </div>
   )
 }

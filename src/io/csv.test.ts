@@ -36,4 +36,9 @@ describe('CSV 导入 / 导出', () => {
     expect(sheet.get(0, 0)?.f).toBe('1+2')
     expect(workbook.styles.get(sheet.get(0, 1)?.s).numFmt).toBe('date')
   })
+
+  it('按传入名称命名导入的工作表', () => {
+    const workbook = importCSV('id,name\n1,alpha', '订单明细')
+    expect(workbook.sheets[0].name).toBe('订单明细')
+  })
 })

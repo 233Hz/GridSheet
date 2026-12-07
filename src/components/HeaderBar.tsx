@@ -44,9 +44,8 @@ export function HeaderBar() {
     store.openXlsxBuffer(buffer, file.name)
   }
 
-  const openCsv = async (file: File) => {
-    const text = await file.text()
-    store.importCsvText(text, file.name)
+  const openCsv = (files: File[]) => {
+    store.openCsvFiles(files)
   }
 
   return (
@@ -147,10 +146,11 @@ export function HeaderBar() {
         ref={csvInput}
         type="file"
         accept=".csv,text/csv,text/plain"
+        multiple
         hidden
         onChange={(event) => {
-          const file = event.target.files?.[0]
-          if (file) void openCsv(file)
+          const files = Array.from(event.target.files ?? [])
+          if (files.length) void openCsv(files)
           event.target.value = ''
         }}
       />

@@ -8,21 +8,20 @@ export function createSampleWorkbook(): Workbook {
   const headerStyle = styles.intern({
     bold: true,
     color: '#ffffff',
-    bg: '#4f46e5',
+    bg: '#111111',
     hAlign: 'center',
     vAlign: 'middle',
   })
   const titleStyle = styles.intern({
     bold: true,
     fontSize: 16,
-    color: '#1f2937',
     vAlign: 'middle',
   })
   const moneyStyle = styles.intern({ numFmt: 'currency' })
   const percentStyle = styles.intern({ numFmt: 'percent' })
   const intStyle = styles.intern({ numFmt: 'integer' })
   const dateStyle = styles.intern({ numFmt: 'date' })
-  const mutedStyle = styles.intern({ color: '#64748b' })
+  const mutedStyle = styles.intern({ color: '#999999' })
 
   const sheet = wb.addSheet('销售报表')
   sheet.freezeRows = 2

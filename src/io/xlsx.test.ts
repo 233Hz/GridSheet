@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { unzipSync } from 'fflate'
 import { Workbook } from '../core/workbook'
 import { EditorModel } from '../core/model'
-import { exportXlsx, importXlsx } from './xlsx'
+import { exportXlsx, importXlsx, parseXlsx } from './xlsx'
 import { readXlsxExtras } from './xlsxStyles'
 
 describe('xlsx 导出 / 导入', () => {
@@ -78,5 +78,25 @@ describe('xlsx 导出 / 导入', () => {
     expect((headerStyle.bg ?? '').toUpperCase()).toBe('#4F46E5')
     const titleStyle = imported.styles.get(sheet.get(0, 0)?.s)
     expect(titleStyle.fontSize).toBe(16)
+  })
+
+  it('可选择部分工作表导入', () => {
+    const workbook = new Workbook(false)
+    const summary = workbook.addSheet('汇总')
+    summary.setRaw(0, 0, { v: 'A' })
+    const detail = workbook.addSheet('明细')
+    detail.setRaw(0, 0, { v: 'B' })
+    detail.setRaw(1, 2, { v: 3 })
+    const bytes = exportXlsx(new EditorModel(workbook))
+
+    const parsed = parseXlsx(bytes)
+    expect(parsed.sheets.map((sheet) => sheet.name)).toEqual(['汇总', '明细'])
+    expect(parsed.sheets[0]).toMatchObject({ rows: 1, cols: 1 })
+    expect(parsed.sheets[1]).toMatchObject({ rows: 2, cols: 3 })
+
+    const imported = importXlsx(bytes, ['明细'])
+    expect(imported.sheets.map((sheet) => sheet.name)).toEqual(['明细'])
+    expect(imported.sheets[0].get(0, 0)?.v).toBe('B')
+    expect(imported.sheets[0].get(1, 2)?.v).toBe(3)
   })
 })

@@ -50,4 +50,31 @@ describe('序列化 / 反序列化', () => {
     const decoded = decodeDoc(bytes)
     expect(decoded.sheets[0].cells[0][2]).toBe('hello')
   })
+
+  it('保留工作表关联并在加载后重新映射', () => {
+    const workbook = new Workbook(false)
+    const orders = workbook.addSheet('订单')
+    const customers = workbook.addSheet('客户')
+    orders.setRaw(0, 0, { v: 'A001' })
+    customers.setRaw(0, 0, { v: 'A001' })
+    workbook.links.push({
+      id: 'k-test',
+      a: { sheetId: orders.id, col: 0, r1: 0, r2: 0 },
+      b: { sheetId: customers.id, col: 0, r1: 0, r2: 0 },
+    })
+
+    const doc = serializeWorkbook(workbook, orders.id)
+    expect(doc.links).toEqual([
+      {
+        a: { sheet: '订单', col: 0, r1: 0, r2: 0 },
+        b: { sheet: '客户', col: 0, r1: 0, r2: 0 },
+      },
+    ])
+
+    const restored = workbookFromDoc(doc)
+    expect(restored.links).toHaveLength(1)
+    const model = new EditorModel(restored)
+    const hit = model.lookupLinks(restored.sheets[0].id, 0, 0)
+    expect(hit[0]?.targetSheetId).toBe(restored.sheets[1].id)
+  })
 })

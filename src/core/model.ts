@@ -12,9 +12,10 @@ import {
   normRange,
   singleCellRange,
 } from './types'
-import type { Cell, CellStyle, Pos, Range, Selection } from './types'
-import { Workbook } from './workbook'
+import type { Cell, CellStyle, LinkSide, Pos, Range, Selection, SheetLink } from './types'
+import { Workbook, nextLinkId } from './workbook'
 import { mergeStyle } from './style'
+import { appendSheets } from './merge'
 
 export interface CellEdit {
   sheet: Sheet
@@ -40,6 +41,13 @@ export interface SelectionStats {
   max: number
 }
 
+export interface LinkMatch {
+  linkId: string
+  targetSheetId: string
+  targetCol: number
+  cells: Pos[]
+}
+
 function cloneCell(cell: Cell | undefined | null): Cell | null {
   if (!cell) return null
   return { v: cell.v, f: cell.f, s: cell.s }
@@ -60,6 +68,8 @@ export class EditorModel {
   cutRange: { sheetId: string; range: Range } | null = null
   onChange: (() => void) | null = null
   onDocumentChange: (() => void) | null = null
+  private docSeq = 0
+  private linkCache = new Map<string, { seq: number; map: Map<string, Pos[]> }>()
 
   constructor(workbook?: Workbook) {
     this.workbook = workbook ?? new Workbook()
@@ -87,6 +97,7 @@ export class EditorModel {
   }
 
   private documentChanged(): void {
+    this.docSeq += 1
     this.onDocumentChange?.()
   }
 
@@ -452,6 +463,7 @@ export class EditorModel {
       },
       opts.coalesceKey,
     )
+    this.docSeq += 1
     this.bump()
   }
 
@@ -478,6 +490,7 @@ export class EditorModel {
       if (hasFormula) this.engine.setCells(sheet, entries)
       else this.engine.markDirty(sheet)
     }
+    this.docSeq += 1
     this.bump()
   }
 
@@ -899,6 +912,106 @@ export class EditorModel {
     this.documentChanged()
     this.bump()
     return sheet
+  }
+
+  /** 把另一个工作簿中的工作表追加到当前工作簿末尾 */
+  appendWorkbook(source: Workbook, sheetIds: string[]): Sheet[] {
+    const added = appendSheets(this.workbook, source, sheetIds)
+    if (!added.length) return added
+    for (const sheet of added) this.engine.registerSheet(sheet)
+    if (added.some((sheet) => this.engine.sheetHasFormula(sheet))) {
+      for (const sheet of added) this.engine.syncSheet(sheet)
+    }
+    this.documentChanged()
+    this.bump()
+    return added
+  }
+
+  // ------------------------------------------------------------------ 关联字段
+
+  addLink(a: LinkSide, b: LinkSide): SheetLink {
+    const link: SheetLink = { id: nextLinkId(), a: { ...a }, b: { ...b } }
+    this.workbook.links.push(link)
+    this.documentChanged()
+    this.bump()
+    return link
+  }
+
+  removeLink(id: string): boolean {
+    const before = this.workbook.links.length
+    this.workbook.links = this.workbook.links.filter((link) => link.id !== id)
+    if (this.workbook.links.length === before) return false
+    this.documentChanged()
+    this.bump()
+    return true
+  }
+
+  private inLinkSide(side: LinkSide, sheetId: string, r: number, c: number): boolean {
+    return side.sheetId === sheetId && side.col === c && r >= side.r1 && r <= side.r2
+  }
+
+  /** 当前单元格是否位于任意关联字段内（用于光标与提示） */
+  hasLinkAt(sheetId: string, r: number, c: number): boolean {
+    return this.workbook.links.some(
+      (link) => this.inLinkSide(link.a, sheetId, r, c) || this.inLinkSide(link.b, sheetId, r, c),
+    )
+  }
+
+  /** 按显示值查找当前单元格的关联目标；同一字段关联到多张表时返回多条 */
+  lookupLinks(sheetId: string, r: number, c: number): LinkMatch[] {
+    const sheet = this.getSheet(sheetId)
+    if (!sheet) return []
+    const key = this.displayText(sheet, r, c).trim()
+    if (!key) return []
+    const out: LinkMatch[] = []
+    for (const link of this.workbook.links) {
+      const other = this.inLinkSide(link.a, sheetId, r, c)
+        ? link.b
+        : this.inLinkSide(link.b, sheetId, r, c)
+          ? link.a
+          : null
+      if (!other) continue
+      const cells = this.linkSideIndex(other).get(key)
+      if (cells?.length) {
+        out.push({
+          linkId: link.id,
+          targetSheetId: other.sheetId,
+          targetCol: other.col,
+          cells,
+        })
+      }
+    }
+    return out
+  }
+
+  private linkSideIndex(side: LinkSide): Map<string, Pos[]> {
+    const cacheKey = `${side.sheetId}:${side.col}:${side.r1}:${side.r2}`
+    const cached = this.linkCache.get(cacheKey)
+    if (cached && cached.seq === this.docSeq) return cached.map
+    const map = new Map<string, Pos[]>()
+    const sheet = this.getSheet(side.sheetId)
+    if (sheet) {
+      const start = Math.max(0, side.r1)
+      const end = Math.min(side.r2, MAX_ROWS - 1)
+      for (let r = start; r <= end; r++) {
+        const text = this.displayText(sheet, r, side.col).trim()
+        if (!text) continue
+        const list = map.get(text)
+        if (list) list.push({ r, c: side.col })
+        else map.set(text, [{ r, c: side.col }])
+      }
+    }
+    this.linkCache.set(cacheKey, { seq: this.docSeq, map })
+    return map
+  }
+
+  restoreSelection(selection: Selection): void {
+    this.selection = {
+      ranges: selection.ranges.map((range) => ({ ...range })),
+      active: { ...selection.active },
+      anchor: { ...selection.anchor },
+    }
+    this.bump()
   }
 
   removeSheet(id: string): boolean {

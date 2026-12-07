@@ -12,7 +12,7 @@ import { readXlsxExtras } from './xlsxStyles'
 // ---------------------------------------------------------------------------
 
 const FONT_NAME = 'Microsoft YaHei'
-const DEFAULT_FONT_COLOR = 'FF1F2937'
+const DEFAULT_FONT_COLOR = 'FF111111'
 
 const NUMFMT: Partial<Record<NumberFormatId, string>> = {
   number: '#,##0.00',
@@ -428,7 +428,37 @@ ${sheetEntries
 
 const CELL_ADDR = /^([A-Z]{1,3})(\d{1,7})$/
 
-export function importXlsx(data: ArrayBuffer | Uint8Array): Workbook {
+export interface XlsxSheetInfo {
+  name: string
+  rows: number
+  cols: number
+}
+
+export interface ParsedXlsx {
+  workbook: Workbook
+  sheets: XlsxSheetInfo[]
+}
+
+function sheetInfos(wb: XLSX.WorkBook, workbook: Workbook): XlsxSheetInfo[] {
+  return workbook.sheets.map((sheet, index) => {
+    const ws = wb.Sheets[wb.SheetNames[index]] as XLSX.WorkSheet | undefined
+    const ref = ws?.['!ref']
+    if (!ref) return { name: sheet.name, rows: 0, cols: 0 }
+    try {
+      const range = XLSX.utils.decode_range(ref)
+      return {
+        name: sheet.name,
+        rows: Math.max(0, range.e.r - range.s.r + 1),
+        cols: Math.max(0, range.e.c - range.s.c + 1),
+      }
+    } catch {
+      return { name: sheet.name, rows: 0, cols: 0 }
+    }
+  })
+}
+
+/** 解析 xlsx，返回完整工作簿与各工作表概要（导入前选择用） */
+export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
   const wb = XLSX.read(data, {
     type: 'array',
     cellFormula: true,
@@ -549,6 +579,16 @@ export function importXlsx(data: ArrayBuffer | Uint8Array): Workbook {
   }
 
   if (!workbook.sheets.length) workbook.addSheet()
+  return { workbook, sheets: sheetInfos(wb, workbook) }
+}
+
+/**
+ * 导入 xlsx。`sheetNames` 为空 / 省略时导入全部工作表；
+ * 传入名称列表时只保留选中的工作表。
+ */
+export function importXlsx(data: ArrayBuffer | Uint8Array, sheetNames?: string[]): Workbook {
+  const { workbook } = parseXlsx(data)
+  if (sheetNames?.length) workbook.retainSheets(sheetNames)
   return workbook
 }
 

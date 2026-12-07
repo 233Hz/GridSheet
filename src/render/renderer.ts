@@ -80,6 +80,12 @@ export class GridRenderer {
   findCells: Pos[] = []
   /** 区域对比中不一致的单元格 */
   diffCells: Pos[] = []
+  /** 当前表中已设置关联的字段列 */
+  linkRanges: Range[] = []
+  /** 编辑公式时框选单元格的预览区域 */
+  pointRange: Range | null = null
+  /** 是否按住了 Alt（用于把关联单元格置灰） */
+  altDown = false
 
   private raf = 0
   private textWidthCache = new Map<string, number>()
@@ -392,33 +398,18 @@ export class GridRenderer {
   }
 
   /**
-   * 缩放：默认围绕视口中心保持位置，避免选中远处单元格时缩放导致视图跳动。
-   * 传入 anchor 时围绕指定单元格缩放。
+   * 缩放：按比例缩放滚动偏移，保持视口左上角的内容不移动，
+   * 避免放大后起始内容跑出视口；冻结区随缩放一起变大。
    */
-  setZoom(zoom: number, anchor?: Pos): void {
+  setZoom(zoom: number): void {
     const next = clamp(Math.round(zoom * 100) / 100, 0.5, 2)
     if (next === this.zoom) return
-    const sheet = this.sheet
-
-    let anchorPos = anchor
-    if (!anchorPos) {
-      const centerX = (HEADER_WIDTH + this.width) / 2
-      const centerY = (HEADER_HEIGHT + this.height) / 2
-      const c = this.colAt(centerX)
-      const r = this.rowAt(centerY)
-      if (c !== null && r !== null) anchorPos = { r, c }
-    }
-
-    const oldX = anchorPos ? this.colX(anchorPos.c) : 0
-    const oldY = anchorPos ? this.rowY(anchorPos.r) : 0
+    const prev = this.zoom
     this.zoom = next
-    if (anchorPos) {
-      if (anchorPos.c >= sheet.freezeCols) {
-        this.scrollX = HEADER_WIDTH + sheet.colAxis.offset(anchorPos.c) * next - oldX
-      }
-      if (anchorPos.r >= sheet.freezeRows) {
-        this.scrollY = HEADER_HEIGHT + sheet.rowAxis.offset(anchorPos.r) * next - oldY
-      }
+    if (prev > 0) {
+      const ratio = next / prev
+      this.scrollX *= ratio
+      this.scrollY *= ratio
     }
     this.clampScroll()
     this.textWidthCache.clear()
@@ -510,6 +501,8 @@ export class GridRenderer {
     this.drawQuadrant(frozenRows, scrollCols, topClip)
     this.drawQuadrant(scrollRows, frozenCols, leftClip)
     this.drawQuadrant(frozenRows, frozenCols, cornerClip)
+
+    this.drawLinkCells()
 
     // 冻结分隔线
     ctx.save()
@@ -812,7 +805,10 @@ export class GridRenderer {
   /** 查找匹配 / 公式引用高亮 */
   private drawOverlays(): void {
     if (
-      (!this.findCells.length && !this.formulaRefs.length && !this.diffCells.length) ||
+      (!this.findCells.length &&
+        !this.formulaRefs.length &&
+        !this.diffCells.length &&
+        !this.pointRange) ||
       !this.width
     ) {
       return
@@ -826,7 +822,7 @@ export class GridRenderer {
     ctx.clip()
 
     if (this.findCells.length) {
-      ctx.fillStyle = 'rgba(250, 204, 21, 0.28)'
+      ctx.fillStyle = this.theme.headerActiveBg
       let drawn = 0
       for (const pos of this.findCells) {
         if (drawn++ > 6000) break
@@ -838,7 +834,7 @@ export class GridRenderer {
     }
 
     if (this.diffCells.length) {
-      ctx.strokeStyle = 'rgba(225, 29, 72, 0.95)'
+      ctx.strokeStyle = this.theme.danger
       ctx.lineWidth = 2
       let drawn = 0
       for (const pos of this.diffCells) {
@@ -855,15 +851,48 @@ export class GridRenderer {
         const rect = this.rangeRect(range)
         if (rect.x + rect.w < left || rect.y + rect.h < top) continue
         if (rect.x > this.width || rect.y > this.height) continue
-        ctx.fillStyle = 'rgba(37, 99, 235, 0.08)'
+        ctx.fillStyle = this.theme.selectionFill
         ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
-        ctx.strokeStyle = 'rgba(37, 99, 235, 0.85)'
+        ctx.strokeStyle = this.theme.selectionBorder
         ctx.lineWidth = 1.5
         ctx.setLineDash([4, 3])
         ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
         ctx.setLineDash([])
       }
     }
+
+    if (this.pointRange) {
+      const rect = this.rangeRect(this.pointRange)
+      ctx.fillStyle = this.theme.selectionFill
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+      ctx.strokeStyle = this.theme.selectionBorder
+      ctx.lineWidth = 1.5
+      ctx.setLineDash([4, 3])
+      ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
+      ctx.setLineDash([])
+    }
+    ctx.restore()
+  }
+
+  /** 按住 Alt 时，仅把鼠标所在的关联单元格轻微置灰，提示可点击 */
+  private drawLinkCells(): void {
+    if (!this.altDown || !this.hoverCell) return
+    const hover = this.hoverCell
+    const inLink = this.linkRanges.some(
+      (range) => hover.c === range.c1 && hover.r >= range.r1 && hover.r <= range.r2,
+    )
+    if (!inLink) return
+    const { ctx } = this
+    const left = HEADER_WIDTH
+    const top = HEADER_HEIGHT
+    const rect = this.cellRect(hover.r, hover.c)
+    if (rect.y > this.height || rect.y + rect.h < top) return
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(left, top, Math.max(0, this.width - left), Math.max(0, this.height - top))
+    ctx.clip()
+    ctx.fillStyle = this.theme.selectionFill
+    ctx.fillRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
     ctx.restore()
   }
 
@@ -1051,6 +1080,7 @@ export class GridRenderer {
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     const filterRange = this.sheet.filterRange
+    const linkedCols = new Set(this.linkRanges.map((range) => range.c1))
     for (const col of cols) {
       if (col.x + col.w <= left) continue
       const selected = this.isColumnSelected(col.c)
@@ -1060,10 +1090,15 @@ export class GridRenderer {
       }
       const inFilter =
         filterRange !== null && col.c >= filterRange.c1 && col.c <= filterRange.c2
+      const linked = linkedCols.has(col.c) && col.w >= 40
+      const shift = (inFilter ? 5 : 0) + (linked ? 6 : 0)
       ctx.fillStyle = selected ? this.theme.headerActiveText : this.theme.headerText
-      ctx.fillText(colLabel(col.c), col.x + col.w / 2 - (inFilter ? 5 : 0), top / 2 + 0.5)
+      ctx.fillText(colLabel(col.c), col.x + col.w / 2 - shift, top / 2 + 0.5)
       if (inFilter) {
         this.drawFilterFunnel(col, this.sheet.filterConditions.has(col.c))
+      }
+      if (linked) {
+        this.drawLinkIcon(col, inFilter, selected ? this.theme.headerActiveText : this.theme.headerText)
       }
       ctx.strokeStyle = this.theme.headerBorder
       ctx.beginPath()
@@ -1072,6 +1107,22 @@ export class GridRenderer {
       ctx.lineTo(x, top)
       ctx.stroke()
     }
+    ctx.restore()
+  }
+
+  /** 列头上的关联小图标（两个相扣的链环） */
+  private drawLinkIcon(col: VisibleCol, hasFilter: boolean, color: string): void {
+    const { ctx } = this
+    const cx = col.x + col.w - (hasFilter ? 26 : 13)
+    const cy = HEADER_HEIGHT / 2 + 0.5
+    ctx.save()
+    ctx.strokeStyle = color
+    ctx.lineWidth = 1.2
+    ctx.lineCap = 'round'
+    this.roundRect(cx - 6.5, cy - 3, 8, 6, 2.5)
+    ctx.stroke()
+    this.roundRect(cx - 1.5, cy - 3, 8, 6, 2.5)
+    ctx.stroke()
     ctx.restore()
   }
 
@@ -1157,15 +1208,15 @@ export class GridRenderer {
     }
     ctx.stroke()
     ctx.setLineDash([])
-    ctx.font = `600 11px ${this.fontFamily}`
+    ctx.font = `500 11px ${this.fontFamily}`
     const label = guide.label
     const w = ctx.measureText(label).width + 14
     const x = guide.axis === 'col' ? guide.pos + 8 : 8
     const y = guide.axis === 'col' ? HEADER_HEIGHT + 10 : guide.pos + 8
     ctx.fillStyle = this.theme.activeBorder
-    this.roundRect(x, y, w, 20, 5)
+    this.roundRect(x, y, w, 20, 2)
     ctx.fill()
-    ctx.fillStyle = '#fff'
+    ctx.fillStyle = this.theme.background
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     ctx.fillText(label, x + w / 2, y + 10.5)

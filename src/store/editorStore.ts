@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { EditorModel } from '../core/model'
 import type { CellDraft } from '../core/model'
-import type { Cell, CellStyle, NumberFormatId, Range, Selection } from '../core/types'
+import type { Cell, CellStyle, NumberFormatId, Range, Selection, LinkSide } from '../core/types'
 import {
   MAX_COLS,
   MAX_ROWS,
@@ -31,6 +31,8 @@ import { AutoSaver } from '../persistence/autosave'
 import type { LoadedDocument, SaveState } from '../persistence/autosave'
 import { exportCSV as buildCSV, importCSV } from '../io/csv'
 import { downloadFile } from '../io/download'
+import type { ParsedXlsx } from '../io/xlsx'
+import { appendSheets } from '../core/merge'
 
 export type ThemeName = 'light' | 'dark'
 
@@ -86,6 +88,30 @@ export interface CompareState {
   equal: boolean
 }
 
+export interface ImportItem {
+  key: string
+  name: string
+  rows: number
+  cols: number
+}
+
+export interface ImportDialogState {
+  title: string
+  kind: 'xlsx' | 'csv'
+  items: ImportItem[]
+  selected: string[]
+  append: boolean
+}
+
+interface CsvImportEntry extends ImportItem {
+  workbook: Workbook
+  sheetId: string
+}
+
+type PendingImport =
+  | { kind: 'xlsx'; parsed: ParsedXlsx }
+  | { kind: 'csv'; entries: CsvImportEntry[] }
+
 export interface EditorState {
   rev: number
   ready: boolean
@@ -102,6 +128,10 @@ export interface EditorState {
   formatPainter: CellStyle | null
   filterMenu: FilterMenuState | null
   compare: CompareState | null
+  importDialog: ImportDialogState | null
+  linkDraft: LinkSide | null
+  linkHistory: Array<{ sheetId: string; selection: Selection }>
+  editPointing: boolean
 
   // 选区 / 导航
   selectCell: (r: number, c: number, opts?: { extend?: boolean; add?: boolean }) => void
@@ -119,6 +149,8 @@ export interface EditorState {
   updateEdit: (value: string) => void
   commitEdit: (move?: 'down' | 'up' | 'left' | 'right' | 'none') => void
   cancelEdit: () => void
+  setEditPointing: (pointing: boolean) => void
+  insertReference: (ref: string) => number | null
 
   // 剪贴板
   copySelection: (cut?: boolean) => void
@@ -171,6 +203,14 @@ export interface EditorState {
   compareSelections: () => void
   closeCompare: () => void
 
+  // 关联字段
+  beginLink: () => void
+  confirmLink: () => void
+  cancelLink: () => void
+  removeLink: (id: string) => void
+  navigateLink: (r: number, c: number) => boolean
+  navigateLinkBack: () => boolean
+
   // 工作表
   addSheet: () => void
   removeSheet: (id: string) => void
@@ -184,7 +224,12 @@ export interface EditorState {
   loadSample: () => void
   generateBenchmark: () => void
   openXlsxBuffer: (buffer: ArrayBuffer, fileName: string) => void
-  importCsvText: (text: string, fileName: string) => void
+  openCsvFiles: (files: File[]) => void
+  toggleImportItem: (key: string) => void
+  setAllImportItems: (selected: boolean) => void
+  setImportAppend: (append: boolean) => void
+  confirmImport: () => void
+  closeImportDialog: () => void
   exportXlsxFile: () => void
   exportCsvFile: () => void
   saveNow: () => void
@@ -211,6 +256,26 @@ let autosaver: AutoSaver | null = null
 let toastSeq = 0
 let clipboardFallback = false
 let autosaveSuspended = false
+/** 已解析但尚未确认导入的文件（选择工作表期间暂存） */
+let pendingImport: PendingImport | null = null
+/** 当前编辑框内的选区，供点击单元格插入引用时使用 */
+let editSelection: { start: number; end: number } | null = null
+const editCaretListeners = new Set<(caret: number) => void>()
+
+/** 同步编辑框选区（输入、点击、选中变化时调用） */
+export function syncEditSelection(start: number, end = start): void {
+  editSelection = { start, end }
+}
+
+/** 插入单元格引用后，通知编辑框恢复焦点并设置光标 */
+export function onEditCaret(listener: (caret: number) => void): () => void {
+  editCaretListeners.add(listener)
+  return () => editCaretListeners.delete(listener)
+}
+
+function emitEditCaret(caret: number): void {
+  for (const listener of editCaretListeners) listener(caret)
+}
 
 /** 内部 execCommand('copy') 执行期间，避免 copy 事件处理器递归调用 */
 export function isClipboardFallbackActive(): boolean {
@@ -266,6 +331,10 @@ function selectionSnapshot(model: EditorModel): Selection {
     active: { ...model.selection.active },
     anchor: { ...model.selection.anchor },
   }
+}
+
+function sameLinkSide(a: LinkSide, b: LinkSide): boolean {
+  return a.sheetId === b.sheetId && a.col === b.col && a.r1 === b.r1 && a.r2 === b.r2
 }
 
 function copyCellForFill(cell: Cell | null, dr: number, dc: number): Cell | null {
@@ -349,10 +418,12 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
   const adopt = (workbook: Workbook, options: { persist?: boolean; message?: string } = {}) => {
     const model = getModel()
+    pendingImport = null
     autosaveSuspended = options.persist === false
     if (autosaveSuspended) autosaver?.cancel()
     model.reset(workbook)
     if (model.workbookHasFormulas()) model.syncAllFormulas()
+    if (rendererRef) rendererRef.pointRange = null
     rendererRef?.setZoom(1)
     rendererRef?.setScroll(0, 0)
     set({
@@ -362,6 +433,10 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       formatPainter: null,
       filterMenu: null,
       compare: null,
+      importDialog: null,
+      linkDraft: null,
+      linkHistory: [],
+      editPointing: false,
     })
     if (options.persist !== false) autosaver?.schedule()
     else autosaver?.cancel()
@@ -393,6 +468,10 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     formatPainter: null,
     filterMenu: null,
     compare: null,
+    importDialog: null,
+    linkDraft: null,
+    linkHistory: [],
+    editPointing: false,
 
     // ------------------------------------------------------------------ 选区
 
@@ -475,15 +554,18 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const model = getModel()
       const pos = model.normalizePos(r, c)
       const existing = model.inputOf(model.sheet, pos.r, pos.c)
+      const value = seed !== undefined ? seed : existing
+      editSelection = { start: value.length, end: value.length }
       set({
         edit: {
           r: pos.r,
           c: pos.c,
-          value: seed !== undefined ? seed : existing,
+          value,
           initial: existing,
           source,
         },
         contextMenu: null,
+        editPointing: false,
       })
       rendererRef?.ensureVisible(pos.r, pos.c)
     },
@@ -494,11 +576,31 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       set({ edit: { ...edit, value } })
     },
 
+    setEditPointing: (pointing) => {
+      if (get().editPointing !== pointing) set({ editPointing: pointing })
+    },
+
+    insertReference: (ref) => {
+      const edit = get().edit
+      if (!edit) return null
+      const value = edit.value
+      const start = Math.max(0, Math.min(editSelection?.start ?? value.length, value.length))
+      const end = Math.max(start, Math.min(editSelection?.end ?? start, value.length))
+      const next = value.slice(0, start) + ref + value.slice(end)
+      const caret = start + ref.length
+      editSelection = { start: caret, end: caret }
+      get().updateEdit(next)
+      emitEditCaret(caret)
+      return caret
+    },
+
     commitEdit: (move = 'down') => {
       const edit = get().edit
       if (!edit) return
       const model = getModel()
-      set({ edit: null })
+      editSelection = null
+      set({ edit: null, editPointing: false })
+      if (rendererRef) rendererRef.pointRange = null
       const sheet = model.sheet
       if (edit.value !== edit.initial) {
         model.setCellInput(sheet, edit.r, edit.c, edit.value)
@@ -514,7 +616,9 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     },
 
     cancelEdit: () => {
-      set({ edit: null })
+      editSelection = null
+      set({ edit: null, editPointing: false })
+      if (rendererRef) rendererRef.pointRange = null
       rendererRef?.canvas.focus()
     },
 
@@ -1102,6 +1206,125 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       if (get().compare) set({ compare: null })
     },
 
+    // ------------------------------------------------------------------ 关联字段
+
+    beginLink: () => {
+      commitPending()
+      if (get().linkDraft) {
+        set({ linkDraft: null })
+        notify('已取消关联设置')
+        return
+      }
+      const model = getModel()
+      const sheet = model.sheet
+      const range = model.selection.ranges[0]
+      if (!range || range.c1 !== range.c2) {
+        notify('请先框选单列作为关联字段')
+        return
+      }
+      const bounds = sheet.usedBounds()
+      if (!bounds.rows || range.r1 > bounds.maxRow) {
+        notify('当前列没有可关联的数据')
+        return
+      }
+      const source: LinkSide = {
+        sheetId: sheet.id,
+        col: range.c1,
+        r1: range.r1,
+        r2: Math.min(range.r2, bounds.maxRow),
+      }
+      set({
+        linkDraft: source,
+        contextMenu: null,
+        filterMenu: null,
+        compare: null,
+        formatPainter: null,
+        find: { ...get().find, open: false },
+      })
+      notify('已选择源字段，请切换到另一张工作表并框选目标列')
+    },
+
+    confirmLink: () => {
+      const draft = get().linkDraft
+      if (!draft) return
+      const model = getModel()
+      const sheet = model.sheet
+      if (sheet.id === draft.sheetId) {
+        notify('请切换到另一张工作表并框选目标列')
+        return
+      }
+      const range = model.selection.ranges[0]
+      if (!range || range.c1 !== range.c2) {
+        notify('目标字段也必须是单列')
+        return
+      }
+      const bounds = sheet.usedBounds()
+      if (!bounds.rows || range.r1 > bounds.maxRow) {
+        notify('目标列没有可关联的数据')
+        return
+      }
+      const target: LinkSide = {
+        sheetId: sheet.id,
+        col: range.c1,
+        r1: range.r1,
+        r2: Math.min(range.r2, bounds.maxRow),
+      }
+      const exists = model.workbook.links.some(
+        (link) =>
+          (sameLinkSide(link.a, draft) && sameLinkSide(link.b, target)) ||
+          (sameLinkSide(link.a, target) && sameLinkSide(link.b, draft)),
+      )
+      set({ linkDraft: null })
+      if (exists) {
+        notify('该关联已经存在')
+        return
+      }
+      model.addLink(draft, target)
+      notify('关联已建立：Alt+点击字段可跳转，Alt+← 返回')
+    },
+
+    cancelLink: () => {
+      if (!get().linkDraft) return
+      set({ linkDraft: null })
+    },
+
+    removeLink: (id) => {
+      if (getModel().removeLink(id)) notify('关联已删除')
+    },
+
+    navigateLink: (r, c) => {
+      const model = getModel()
+      const hit = model.lookupLinks(model.activeSheetId, r, c)[0]
+      if (!hit || !hit.cells.length) return false
+      const before = { sheetId: model.activeSheetId, selection: selectionSnapshot(model) }
+      const first = hit.cells[0]
+      if (hit.targetSheetId !== model.activeSheetId) model.setActiveSheet(hit.targetSheetId)
+      model.selectRange(singleCellRange(first.r, first.c))
+      for (let i = 1; i < hit.cells.length; i++) {
+        model.selectRange(singleCellRange(hit.cells[i].r, hit.cells[i].c), { add: true })
+      }
+      rendererRef?.ensureVisible(first.r, first.c)
+      set({ linkHistory: [...get().linkHistory.slice(-49), before] })
+      notify(
+        hit.cells.length > 1
+          ? `已跳转，共 ${hit.cells.length} 处匹配`
+          : `已跳转到 ${cellLabel(first.r, first.c)}`,
+      )
+      return true
+    },
+
+    navigateLinkBack: () => {
+      const history = get().linkHistory
+      if (!history.length) return false
+      const last = history[history.length - 1]
+      set({ linkHistory: history.slice(0, -1) })
+      const model = getModel()
+      if (last.sheetId !== model.activeSheetId) model.setActiveSheet(last.sheetId)
+      model.restoreSelection(last.selection)
+      rendererRef?.ensureVisible(last.selection.active.r, last.selection.active.c)
+      return true
+    },
+
     // ------------------------------------------------------------------ 工作表
 
     addSheet: () => {
@@ -1112,9 +1335,14 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     removeSheet: (id) => {
       if (!getModel().removeSheet(id)) {
         notify('至少需要保留一个工作表')
-      } else {
-        rendererRef?.setScroll(0, 0)
+        return
       }
+      rendererRef?.setScroll(0, 0)
+      const draft = get().linkDraft
+      set({
+        linkDraft: draft?.sheetId === id ? null : draft,
+        linkHistory: get().linkHistory.filter((jump) => jump.sheetId !== id),
+      })
     },
 
     renameSheet: (id, name) => {
@@ -1180,9 +1408,27 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       set({ loading: `正在解析 ${fileName}…` })
       setTimeout(async () => {
         try {
-          const { importXlsx } = await import('../io/xlsx')
-          const wb = importXlsx(buffer)
-          adopt(wb, { message: `已打开 ${fileName}` })
+          const { parseXlsx } = await import('../io/xlsx')
+          const parsed = parseXlsx(buffer)
+          pendingImport = { kind: 'xlsx', parsed }
+          set({
+            importDialog: {
+              title: fileName,
+              kind: 'xlsx',
+              items: parsed.sheets.map((sheet) => ({
+                key: sheet.name,
+                name: sheet.name,
+                rows: sheet.rows,
+                cols: sheet.cols,
+              })),
+              selected: parsed.sheets.map((sheet) => sheet.name),
+              append: false,
+            },
+            contextMenu: null,
+            formatPainter: null,
+            compare: null,
+            filterMenu: null,
+          })
         } catch (err) {
           console.error(err)
           notify('文件解析失败，仅支持 .xlsx 格式')
@@ -1192,20 +1438,129 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       }, 30)
     },
 
-    importCsvText: (text, fileName) => {
+    openCsvFiles: (files) => {
       commitPending()
-      set({ loading: `正在导入 ${fileName}…` })
-      setTimeout(() => {
+      if (!files.length) return
+      const title = files.length === 1 ? files[0].name : `${files.length} 个 CSV 文件`
+      set({ loading: `正在解析 ${title}…` })
+      setTimeout(async () => {
         try {
-          const wb = importCSV(text)
-          adopt(wb, { message: `已导入 ${fileName}` })
+          const entries: CsvImportEntry[] = []
+          for (let index = 0; index < files.length; index++) {
+            const file = files[index]
+            const text = await file.text()
+            const baseName = file.name.replace(/\.[^.]+$/, '').trim() || `CSV ${index + 1}`
+            const workbook = importCSV(text, baseName)
+            const sheet = workbook.sheets[0]
+            const bounds = sheet.usedBounds()
+            entries.push({
+              key: String(index),
+              name: sheet.name,
+              rows: bounds.rows,
+              cols: bounds.cols,
+              workbook,
+              sheetId: sheet.id,
+            })
+          }
+          pendingImport = { kind: 'csv', entries }
+          set({
+            importDialog: {
+              title,
+              kind: 'csv',
+              items: entries.map(({ key, name, rows, cols }) => ({ key, name, rows, cols })),
+              selected: entries.map((entry) => entry.key),
+              append: false,
+            },
+            contextMenu: null,
+            formatPainter: null,
+            compare: null,
+            filterMenu: null,
+          })
         } catch (err) {
           console.error(err)
-          notify('CSV 导入失败')
+          notify('CSV 解析失败')
         } finally {
           set({ loading: null })
         }
       }, 30)
+    },
+
+    toggleImportItem: (key) => {
+      const dialog = get().importDialog
+      if (!dialog) return
+      const selected = dialog.selected.includes(key)
+        ? dialog.selected.filter((item) => item !== key)
+        : [...dialog.selected, key]
+      set({ importDialog: { ...dialog, selected } })
+    },
+
+    setAllImportItems: (selected) => {
+      const dialog = get().importDialog
+      if (!dialog) return
+      set({
+        importDialog: {
+          ...dialog,
+          selected: selected ? dialog.items.map((item) => item.key) : [],
+        },
+      })
+    },
+
+    setImportAppend: (append) => {
+      const dialog = get().importDialog
+      if (!dialog || dialog.append === append) return
+      set({ importDialog: { ...dialog, append } })
+    },
+
+    confirmImport: () => {
+      const dialog = get().importDialog
+      const pending = pendingImport
+      if (!dialog || !pending || !dialog.selected.length) return
+      pendingImport = null
+      set({ importDialog: null })
+
+      const selected = new Set(dialog.selected)
+      let source: Workbook
+      if (pending.kind === 'xlsx') {
+        source = pending.parsed.workbook
+        if (!dialog.append) {
+          source.retainSheets(dialog.items.filter((item) => selected.has(item.key)).map((item) => item.name))
+        }
+      } else {
+        source = new Workbook(false)
+        for (const entry of pending.entries) {
+          if (!selected.has(entry.key)) continue
+          appendSheets(source, entry.workbook, [entry.sheetId])
+        }
+      }
+
+      if (dialog.append) {
+        const ids =
+          pending.kind === 'xlsx'
+            ? source.sheets.filter((sheet) => selected.has(sheet.name)).map((sheet) => sheet.id)
+            : source.sheets.map((sheet) => sheet.id)
+        const added = getModel().appendWorkbook(source, ids)
+        if (!added.length) {
+          notify('没有可追加的工作表')
+          return
+        }
+        getModel().setActiveSheet(added[0].id)
+        rendererRef?.setScroll(0, 0)
+        notify(`已追加 ${added.length} 个工作表`)
+        return
+      }
+
+      if (!source.sheets.length) {
+        notify('没有可导入的工作表')
+        return
+      }
+      adopt(source, {
+        message: `已导入 ${dialog.title} · ${source.sheets.length} 个工作表`,
+      })
+    },
+
+    closeImportDialog: () => {
+      pendingImport = null
+      set({ importDialog: null })
     },
 
     exportXlsxFile: () => {

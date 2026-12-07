@@ -1,13 +1,21 @@
 import { Sheet } from './sheet'
 import { StyleRegistry } from './style'
+import type { SheetLink } from './types'
 
 let sheetSeq = 0
 let unnamedSeq = 0
+let linkSeq = 0
+
+export function nextLinkId(): string {
+  linkSeq += 1
+  return `k${linkSeq}`
+}
 
 /** 工作簿：多工作表 + 全局样式表 */
 export class Workbook {
   sheets: Sheet[] = []
   styles = new StyleRegistry()
+  links: SheetLink[] = []
 
   constructor(withDefaultSheet = true) {
     if (withDefaultSheet) this.addSheet()
@@ -25,7 +33,20 @@ export class Workbook {
     const index = this.sheets.findIndex((s) => s.id === id)
     if (index < 0) return false
     this.sheets.splice(index, 1)
+    this.links = this.links.filter((link) => link.a.sheetId !== id && link.b.sheetId !== id)
     return true
+  }
+
+  /** 只保留指定名称的工作表（存在匹配时至少保留一张，否则新建空白表） */
+  retainSheets(names: string[]): void {
+    const keep = new Set(names)
+    const kept = this.sheets.filter((sheet) => keep.has(sheet.name))
+    if (kept.length) {
+      this.sheets = kept
+      return
+    }
+    this.sheets = []
+    this.addSheet()
   }
 
   sheetById(id: string): Sheet | undefined {
