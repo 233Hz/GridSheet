@@ -2,6 +2,8 @@
 
 一个**纯前端、无需后端**的高性能 Excel 类表格编辑器。Canvas 自绘网格 + HyperFormula 公式引擎 + 自研 xlsx 样式读写，所有数据只留在浏览器里。
 
+**在线演示：<https://233hz.github.io/GridSheet/>**（GitHub Pages，推送 `main` 自动部署）
+
 ```bash
 git clone https://github.com/233Hz/GridSheet.git
 cd GridSheet
@@ -45,7 +47,18 @@ pnpm dev        # 开发服务器，默认 http://localhost:5173
 pnpm build      # 类型检查 + 生产构建
 pnpm preview    # 预览构建产物
 pnpm test       # 运行单元测试（Vitest）
+pnpm build:pages # 构建 GitHub Pages 版本（base = /GridSheet/）
 ```
+
+### GitHub Pages 部署
+
+页面地址：<https://233hz.github.io/GridSheet/>
+
+`.github/workflows/deploy.yml` 会在每次推送到 `main` 时自动执行：安装依赖 → 单元测试 → Pages 构建 → 上传并部署。也可以在 GitHub 仓库的 Actions 页面手动触发 `workflow_dispatch`。
+
+如果 fork 后部署到自己的仓库，需要：
+1. 修改 `vite.config.ts` 中 `mode === 'pages'` 时的 base 为自己的仓库名。
+2. 在仓库 **Settings → Pages → Build and deployment → Source** 选择 **GitHub Actions**。
 
 首次打开会载入一份带公式、格式、冻结窗格的示例工作簿。也可以从「文件」菜单新建空白工作簿、导入 xlsx / CSV，或生成压测数据。
 
