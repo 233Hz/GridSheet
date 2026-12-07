@@ -10,3 +10,5 @@ tmp
 .env
 .env.*
 *.log
+rust-client/target
+rust-client/tmp-*
