@@ -1,0 +1,1016 @@
+import { cellInput, formatNumber, parseInput } from './format'
+import { FormulaEngine } from './formula'
+import type { ComputedCell } from './formula'
+import { History } from './history'
+import { Sheet } from './sheet'
+import {
+  MAX_COLS,
+  MAX_ROWS,
+  cellLabel,
+  clamp,
+  keyCol,
+  normRange,
+  singleCellRange,
+} from './types'
+import type { Cell, CellStyle, Pos, Range, Selection } from './types'
+import { Workbook } from './workbook'
+import { mergeStyle } from './style'
+
+export interface CellEdit {
+  sheet: Sheet
+  r: number
+  c: number
+  before: Cell | null
+  after: Cell | null
+}
+
+export interface CellDraft {
+  r: number
+  c: number
+  cell: Cell | null
+}
+
+export interface SelectionStats {
+  cells: number
+  filled: number
+  numeric: number
+  sum: number
+  average: number
+  min: number
+  max: number
+}
+
+function cloneCell(cell: Cell | undefined | null): Cell | null {
+  if (!cell) return null
+  return { v: cell.v, f: cell.f, s: cell.s }
+}
+
+function sameCell(a: Cell | null, b: Cell | null): boolean {
+  if (!a || !b) return !a && !b
+  return a.v === b.v && a.f === b.f && a.s === b.s
+}
+
+export class EditorModel {
+  workbook: Workbook
+  engine: FormulaEngine
+  history = new History()
+  activeSheetId: string
+  selection: Selection
+  clipboard: { range: Range; sheetId: string; matrix: (Cell | null)[][]; plain: string } | null = null
+  cutRange: { sheetId: string; range: Range } | null = null
+  onChange: (() => void) | null = null
+  onDocumentChange: (() => void) | null = null
+
+  constructor(workbook?: Workbook) {
+    this.workbook = workbook ?? new Workbook()
+    this.engine = new FormulaEngine()
+    for (const sheet of this.workbook.sheets) this.engine.registerSheet(sheet)
+    this.activeSheetId = this.workbook.sheets[0].id
+    this.selection = {
+      ranges: [singleCellRange(0, 0)],
+      active: { r: 0, c: 0 },
+      anchor: { r: 0, c: 0 },
+    }
+    this.history.onChange = () => this.documentChanged()
+  }
+
+  get sheet(): Sheet {
+    return this.workbook.sheetById(this.activeSheetId) ?? this.workbook.sheets[0]
+  }
+
+  getSheet(id: string): Sheet | undefined {
+    return this.workbook.sheetById(id)
+  }
+
+  bump(): void {
+    this.onChange?.()
+  }
+
+  private documentChanged(): void {
+    this.onDocumentChange?.()
+  }
+
+  // ------------------------------------------------------------------ 选区
+
+  normalizePos(r: number, c: number): Pos {
+    r = clamp(Math.floor(r), 0, MAX_ROWS - 1)
+    c = clamp(Math.floor(c), 0, MAX_COLS - 1)
+    const m = this.sheet.getMergeAt(r, c)
+    return m ? { r: m.r1, c: m.c1 } : { r, c }
+  }
+
+  setSelection(r: number, c: number, opts: { extend?: boolean; add?: boolean } = {}): void {
+    const pos = this.normalizePos(r, c)
+    if (opts.add) {
+      this.selection.ranges = [singleCellRange(pos.r, pos.c), ...this.selection.ranges]
+      this.selection.active = pos
+      this.selection.anchor = pos
+    } else if (opts.extend) {
+      // 与 Excel 一致：扩展选区时活动单元格停留在起点，不在鼠标当前位置显示边框
+      const anchor = this.selection.anchor
+      this.selection.ranges[0] = normRange(anchor.r, anchor.c, pos.r, pos.c)
+    } else {
+      this.selection.ranges = [singleCellRange(pos.r, pos.c)]
+      this.selection.active = pos
+      this.selection.anchor = pos
+    }
+    this.bump()
+  }
+
+  selectRange(range: Range, opts: { add?: boolean } = {}): void {
+    const r = normRange(range.r1, range.c1, range.r2, range.c2)
+    if (opts.add) this.selection.ranges = [r, ...this.selection.ranges]
+    else this.selection.ranges = [r]
+    this.selection.active = { r: r.r1, c: r.c1 }
+    this.selection.anchor = { r: r.r1, c: r.c1 }
+    this.bump()
+  }
+
+  selectCols(c1: number, c2: number): void {
+    this.selectRange(normRange(0, c1, MAX_ROWS - 1, c2))
+  }
+
+  selectRows(r1: number, r2: number): void {
+    this.selectRange(normRange(r1, 0, r2, MAX_COLS - 1))
+  }
+
+  selectAll(): void {
+    this.selectRange(normRange(0, 0, MAX_ROWS - 1, MAX_COLS - 1))
+  }
+
+  get primaryRange(): Range {
+    return this.selection.ranges[0]
+  }
+
+  isSelected(r: number, c: number): boolean {
+    for (const range of this.selection.ranges) {
+      if (r >= range.r1 && r <= range.r2 && c >= range.c1 && c <= range.c2) return true
+    }
+    return false
+  }
+
+  selectionStats(): SelectionStats {
+    const range = this.primaryRange
+    let filled = 0
+    let numeric = 0
+    let sum = 0
+    let min = Infinity
+    let max = -Infinity
+    this.sheet.forEachInRange(range, (r, c, cell) => {
+      if (cell.v !== undefined || cell.f !== undefined) filled++
+      const value = this.computedValue(this.sheet, r, c, cell)
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        numeric++
+        sum += value
+        if (value < min) min = value
+        if (value > max) max = value
+      }
+    })
+    const cells = (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1)
+    return {
+      cells,
+      filled,
+      numeric,
+      sum,
+      average: numeric ? sum / numeric : 0,
+      min: numeric ? min : 0,
+      max: numeric ? max : 0,
+    }
+  }
+
+  // ------------------------------------------------------------------ 值读取
+
+  computedValue(sheet: Sheet, r: number, c: number, cell?: Cell): number | string | boolean | null {
+    const target = cell ?? sheet.get(r, c)
+    if (!target) return null
+    if (target.f === undefined) return target.v ?? null
+    const computed = this.engine.getComputed(sheet, r, c, target)
+    return computed.error ? computed.error : computed.value
+  }
+
+  computedCell(sheet: Sheet, r: number, c: number): ComputedCell {
+    return this.engine.getComputed(sheet, r, c, sheet.get(r, c))
+  }
+
+  styleOf(sheet: Sheet, r: number, c: number): CellStyle {
+    const cell = sheet.get(r, c)
+    return this.workbook.styles.get(cell?.s)
+  }
+
+  displayText(sheet: Sheet, r: number, c: number): string {
+    const cell = sheet.get(r, c)
+    if (!cell) return ''
+    const computed = this.engine.getComputed(sheet, r, c, cell)
+    if (computed.error) return computed.error
+    const value = computed.value
+    if (value === null || value === undefined) return ''
+    const style = this.workbook.styles.get(cell.s)
+    if (typeof value === 'number') {
+      return formatNumber(value, style.numFmt)
+    }
+    if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE'
+    return String(value)
+  }
+
+  inputOf(sheet: Sheet, r: number, c: number): string {
+    return cellInput(sheet.get(r, c))
+  }
+
+  setCellInput(sheet: Sheet, r: number, c: number, text: string): boolean {
+    const before = cloneCell(sheet.get(r, c))
+    const parsed = parseInput(text)
+    let after: Cell | null = null
+    if (parsed.cell) {
+      after = { ...parsed.cell }
+      let styleId = before?.s
+      if (parsed.style) {
+        const merged = mergeStyle(this.workbook.styles.get(styleId), parsed.style)
+        styleId = this.workbook.styles.intern(merged)
+      }
+      if (styleId !== undefined) after.s = styleId
+    } else if (before && before.s !== undefined) {
+      // 清空内容但保留格式
+      after = { s: before.s }
+    }
+    if (sameCell(before, after)) return false
+    const edits: CellEdit[] = [{ sheet, r, c, before, after }]
+    this.applyEdits('编辑单元格', edits, {
+      coalesceKey: after?.f !== undefined ? undefined : `edit:${sheet.id}:${r}:${c}`,
+    })
+    return true
+  }
+
+  /** 清空区域内容；keepStyle=true 时保留单元格格式 */
+  clearRange(sheet: Sheet, range: Range, keepStyle: boolean): void {
+    const edits: CellEdit[] = []
+    sheet.forEachInRange(range, (r, c, cell) => {
+      const after = keepStyle && cell.s !== undefined ? { s: cell.s } : null
+      if (!sameCell(cell, after)) edits.push({ sheet, r, c, before: cloneCell(cell), after })
+    })
+    if (!edits.length) return
+    this.applyEdits(keepStyle ? '清除内容' : '清除', edits)
+  }
+
+  clearStyles(sheet: Sheet, range: Range): void {
+    const edits: CellEdit[] = []
+    sheet.forEachInRange(range, (r, c, cell) => {
+      if (cell.s === undefined) return
+      const after: Cell | null = cell.v !== undefined || cell.f !== undefined
+        ? { v: cell.v, f: cell.f }
+        : null
+      edits.push({ sheet, r, c, before: cloneCell(cell), after })
+    })
+    if (!edits.length) return
+    this.applyEdits('清除格式', edits)
+  }
+
+  applyStyle(range: Range, patch: Partial<CellStyle>, label = '设置格式'): void {
+    const sheet = this.sheet
+    const edits = this.styleEdits(sheet, range, patch)
+    if (!edits.length) return
+    this.applyEdits(label, edits)
+  }
+
+  /** 边框模式：全部 / 外框 / 无 / 单边 */
+  applyBorders(
+    range: Range,
+    mode: 'all' | 'outer' | 'none' | 'top' | 'bottom' | 'left' | 'right',
+    color = '#94a3b8',
+  ): void {
+    const sheet = this.sheet
+    const style = (side: 'top' | 'right' | 'bottom' | 'left'): Partial<CellStyle> => {
+      if (mode === 'none') {
+        return {
+          borders: {
+            top: { style: 'none', color },
+            right: { style: 'none', color },
+            bottom: { style: 'none', color },
+            left: { style: 'none', color },
+          },
+        }
+      }
+      const sides: Array<'top' | 'right' | 'bottom' | 'left'> = []
+      if (mode === 'all') sides.push('top', 'right', 'bottom', 'left')
+      else if (mode === 'top' || mode === 'bottom' || mode === 'left' || mode === 'right') {
+        sides.push(mode)
+      }
+      const patch: Partial<CellStyle> = { borders: {} }
+      for (const s of sides) (patch.borders as Record<string, unknown>)[s] = { style: 'thin', color }
+      return patch
+    }
+
+    const edits: CellEdit[] = []
+    const area = (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1)
+    const used = sheet.usedBounds()
+    const collect = (r: number, c: number) => {
+      const cell = sheet.get(r, c)
+      const base = this.workbook.styles.get(cell?.s)
+      let patch: Partial<CellStyle>
+      if (mode === 'outer') {
+        const sides: Array<'top' | 'right' | 'bottom' | 'left'> = []
+        if (r === range.r1) sides.push('top')
+        if (r === range.r2) sides.push('bottom')
+        if (c === range.c1) sides.push('left')
+        if (c === range.c2) sides.push('right')
+        if (!sides.length) return
+        patch = { borders: {} }
+        for (const s of sides) (patch.borders as Record<string, unknown>)[s] = { style: 'thin', color }
+      } else {
+        patch = style('top')
+      }
+      const next = mergeStyle(base, patch)
+      const id = this.workbook.styles.intern(next)
+      let after: Cell | null
+      if (cell) {
+        after = { v: cell.v, f: cell.f, s: id }
+        if (id === 0 && cell.v === undefined && cell.f === undefined) after = null
+      } else {
+        after = id === 0 ? null : { s: id }
+      }
+      if (!sameCell(cell ?? null, after)) {
+        edits.push({ sheet, r, c, before: cloneCell(cell), after })
+      }
+    }
+    if (area <= 30_000) {
+      for (let r = range.r1; r <= range.r2; r++) {
+        for (let c = range.c1; c <= range.c2; c++) collect(r, c)
+      }
+    } else {
+      sheet.forEachInRange(
+        { r1: range.r1, c1: range.c1, r2: Math.min(range.r2, used.maxRow), c2: Math.min(range.c2, used.maxCol) },
+        (r, c) => collect(r, c),
+      )
+      if (!edits.length) collect(range.r1, range.c1)
+    }
+    if (!edits.length) return
+    this.applyEdits('设置边框', edits)
+  }
+
+  private styleEdits(sheet: Sheet, range: Range, patch: Partial<CellStyle>): CellEdit[] {
+    const edits: CellEdit[] = []
+    const area = (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1)
+    const used = sheet.usedBounds()
+    const collect = (r: number, c: number) => {
+      const cell = sheet.get(r, c)
+      const base = this.workbook.styles.get(cell?.s)
+      const next = mergeStyle(base, patch)
+      const id = this.workbook.styles.intern(next)
+      let after: Cell | null
+      if (cell) {
+        after = { v: cell.v, f: cell.f, s: id }
+        if (id === 0 && cell.v === undefined && cell.f === undefined) after = null
+      } else {
+        after = id === 0 ? null : { s: id }
+      }
+      if (!sameCell(cell ?? null, after)) {
+        edits.push({ sheet, r, c, before: cloneCell(cell), after })
+      }
+    }
+    if (area <= 30_000) {
+      for (let r = range.r1; r <= range.r2; r++) {
+        for (let c = range.c1; c <= range.c2; c++) collect(r, c)
+      }
+    } else {
+      const rMax = Math.min(range.r2, used.maxRow)
+      const cMax = Math.min(range.c2, used.maxCol)
+      sheet.forEachInRange(
+        { r1: range.r1, c1: range.c1, r2: rMax, c2: cMax },
+        (r, c) => collect(r, c),
+      )
+      // 选中整列/整行且没有数据时，至少给左上角加格式，避免“看起来没生效”
+      if (!edits.length && range.r1 < MAX_ROWS && range.c1 < MAX_COLS) {
+        collect(range.r1, range.c1)
+      }
+    }
+    return edits
+  }
+
+  /** 撤销后恢复样式：把单元格样式设为指定 id */
+  setCellStyleId(sheet: Sheet, r: number, c: number, styleId: number | undefined): void {
+    const cell = sheet.get(r, c)
+    if (!cell && styleId === undefined) return
+    const after: Cell | null = cell
+      ? { v: cell.v, f: cell.f, s: styleId }
+      : styleId !== undefined
+        ? { s: styleId }
+        : null
+    const edits: CellEdit[] = [{ sheet, r, c, before: cloneCell(cell), after }]
+    this.applyEdits('设置格式', edits)
+  }
+
+  // ------------------------------------------------------------------ 批量写入
+
+  /** 外部（剪贴板/导入/排序）批量写入，返回是否发生变化 */
+  writeCells(sheet: Sheet, drafts: CellDraft[], label = '粘贴'): boolean {
+    const edits: CellEdit[] = []
+    for (const d of drafts) {
+      const before = cloneCell(sheet.get(d.r, d.c))
+      const after = cloneCell(d.cell)
+      if (!sameCell(before, after)) edits.push({ sheet, r: d.r, c: d.c, before, after })
+    }
+    if (!edits.length) return false
+    this.applyEdits(label, edits)
+    return true
+  }
+
+  /**
+   * 核心写入逻辑：立即应用、同步公式引擎、记录撤销。
+   */
+  applyEdits(label: string, edits: CellEdit[], opts: { coalesceKey?: string } = {}): void {
+    if (!edits.length) return
+    const sheetSet = new Set<Sheet>()
+    for (const e of edits) sheetSet.add(e.sheet)
+
+    const hasFormula = edits.some((e) => e.after?.f !== undefined) || this.workbookHasFormulas()
+    if (hasFormula) {
+      this.ensureAllSynced()
+    }
+
+    for (const e of edits) {
+      e.sheet.setRaw(e.r, e.c, cloneCell(e.after))
+    }
+
+    const grouped = new Map<Sheet, Array<{ r: number; c: number; cell: Cell | null }>>()
+    for (const e of edits) {
+      let arr = grouped.get(e.sheet)
+      if (!arr) {
+        arr = []
+        grouped.set(e.sheet, arr)
+      }
+      arr.push({ r: e.r, c: e.c, cell: e.after })
+    }
+    for (const [sheet, entries] of grouped) {
+      if (hasFormula) this.engine.setCells(sheet, entries)
+      else this.engine.markDirty(sheet)
+    }
+
+    this.history.push(
+      {
+        label,
+        undo: () => this.restoreEdits(edits, true),
+        redo: () => this.restoreEdits(edits, false),
+      },
+      opts.coalesceKey,
+    )
+    this.bump()
+  }
+
+  private restoreEdits(edits: CellEdit[], useBefore: boolean): void {
+    const sheetSet = new Set<Sheet>()
+    for (const e of edits) sheetSet.add(e.sheet)
+    const hasFormula = this.workbookHasFormulas()
+    if (hasFormula) {
+      this.ensureAllSynced()
+    }
+    for (const e of edits) {
+      e.sheet.setRaw(e.r, e.c, cloneCell(useBefore ? e.before : e.after))
+    }
+    const grouped = new Map<Sheet, Array<{ r: number; c: number; cell: Cell | null }>>()
+    for (const e of edits) {
+      let arr = grouped.get(e.sheet)
+      if (!arr) {
+        arr = []
+        grouped.set(e.sheet, arr)
+      }
+      arr.push({ r: e.r, c: e.c, cell: useBefore ? e.before : e.after })
+    }
+    for (const [sheet, entries] of grouped) {
+      if (hasFormula) this.engine.setCells(sheet, entries)
+      else this.engine.markDirty(sheet)
+    }
+    this.bump()
+  }
+
+  workbookHasFormulas(): boolean {
+    for (const sheet of this.workbook.sheets) {
+      if (sheet.formulaCount > 0) return true
+    }
+    return false
+  }
+
+  /** 把每张尚未同步的表都灌入公式引擎（跨表引用需要全量数据） */
+  ensureAllSynced(): void {
+    for (const sheet of this.workbook.sheets) {
+      if (this.engine.isDirty(sheet) || !this.engine.hasSheet(sheet)) {
+        this.engine.syncSheet(sheet)
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ 结构操作
+
+  insertRows(at: number, count: number): void {
+    const sheet = this.sheet
+    sheet.clearFilter()
+    const mergesBefore = sheet.merges.slice()
+    const sizesBefore = new Map(sheet.rowAxis.overrides)
+    // insertRows 内部已同步平移合并区和行高
+    sheet.insertRows(at, count)
+    this.recalcSheet(sheet)
+    this.history.push({
+      label: `插入 ${count} 行`,
+      undo: () => {
+        sheet.deleteRows(at, count)
+        sheet.setMerges(mergesBefore.map((m) => ({ ...m })))
+        sheet.rowAxis.load([...sizesBefore.entries()])
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+      redo: () => {
+        sheet.insertRows(at, count)
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  insertCols(at: number, count: number): void {
+    const sheet = this.sheet
+    sheet.clearFilter()
+    const mergesBefore = sheet.merges.slice()
+    const sizesBefore = new Map(sheet.colAxis.overrides)
+    sheet.insertCols(at, count)
+    this.recalcSheet(sheet)
+    this.history.push({
+      label: `插入 ${count} 列`,
+      undo: () => {
+        sheet.deleteCols(at, count)
+        sheet.setMerges(mergesBefore.map((m) => ({ ...m })))
+        sheet.colAxis.load([...sizesBefore.entries()])
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+      redo: () => {
+        sheet.insertCols(at, count)
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  deleteRows(at: number, count: number): void {
+    const sheet = this.sheet
+    sheet.clearFilter()
+    const mergesBefore = sheet.merges.slice()
+    const sizesBefore = new Map(sheet.rowAxis.overrides)
+    const removed = sheet.deleteRows(at, count)
+    this.recalcSheet(sheet)
+    this.history.push({
+      label: `删除 ${count} 行`,
+      undo: () => {
+        sheet.insertRows(at, count)
+        for (const item of removed) sheet.setRaw(item.r, item.c, cloneCell(item.cell))
+        sheet.setMerges(mergesBefore.map((m) => ({ ...m })))
+        sheet.rowAxis.load([...sizesBefore.entries()])
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+      redo: () => {
+        sheet.deleteRows(at, count)
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  deleteCols(at: number, count: number): void {
+    const sheet = this.sheet
+    sheet.clearFilter()
+    const mergesBefore = sheet.merges.slice()
+    const sizesBefore = new Map(sheet.colAxis.overrides)
+    const removed = sheet.deleteCols(at, count)
+    this.recalcSheet(sheet)
+    this.history.push({
+      label: `删除 ${count} 列`,
+      undo: () => {
+        sheet.insertCols(at, count)
+        for (const item of removed) sheet.setRaw(item.r, item.c, cloneCell(item.cell))
+        sheet.setMerges(mergesBefore.map((m) => ({ ...m })))
+        sheet.colAxis.load([...sizesBefore.entries()])
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+      redo: () => {
+        sheet.deleteCols(at, count)
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  private recalcSheet(sheet: Sheet): void {
+    if (this.workbookHasFormulas()) this.engine.syncSheet(sheet)
+    else this.engine.markDirty(sheet)
+  }
+
+  // ------------------------------------------------------------------ 合并 / 冻结 / 尺寸
+
+  mergeRange(range: Range): void {
+    const sheet = this.sheet
+    if (range.r1 === range.r2 && range.c1 === range.c2) return
+    const mergesBefore = sheet.merges.slice()
+    const edits: CellEdit[] = []
+    sheet.forEachInRange(range, (r, c, cell) => {
+      if (r === range.r1 && c === range.c1) return
+      edits.push({ sheet, r, c, before: cloneCell(cell), after: null })
+    })
+    const hasFormula = this.workbookHasFormulas()
+    if (hasFormula) this.ensureAllSynced()
+    for (const e of edits) sheet.setRaw(e.r, e.c, null)
+    sheet.addMerge(range)
+    if (hasFormula) {
+      this.engine.setCells(sheet, edits.map((e) => ({ r: e.r, c: e.c, cell: null })))
+    } else {
+      this.engine.markDirty(sheet)
+    }
+    this.history.push({
+      label: '合并单元格',
+      undo: () => {
+        sheet.setMerges(mergesBefore.map((m) => ({ ...m })))
+        for (const e of edits) sheet.setRaw(e.r, e.c, cloneCell(e.before))
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+      redo: () => {
+        for (const e of edits) sheet.setRaw(e.r, e.c, null)
+        sheet.addMerge(range)
+        this.recalcSheet(sheet)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  unmergeRange(range: Range): void {
+    const sheet = this.sheet
+    const mergesBefore = sheet.merges.slice()
+    const intersects = (m: Range) =>
+      !(m.r2 < range.r1 || m.r1 > range.r2 || m.c2 < range.c1 || m.c1 > range.c2)
+    if (!sheet.merges.some(intersects)) return
+    const applyUnmerge = () => {
+      sheet.merges = sheet.merges.filter((m) => !intersects(m))
+      sheet.rebuildMergeIndex()
+    }
+    applyUnmerge()
+    this.history.push({
+      label: '取消合并',
+      undo: () => {
+        sheet.setMerges(mergesBefore.map((m) => ({ ...m })))
+        this.bump()
+      },
+      redo: () => {
+        applyUnmerge()
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  setFreeze(rows: number, cols: number): void {
+    const sheet = this.sheet
+    const before = { rows: sheet.freezeRows, cols: sheet.freezeCols }
+    sheet.freezeRows = clamp(rows, 0, 200)
+    sheet.freezeCols = clamp(cols, 0, 200)
+    const after = { rows: sheet.freezeRows, cols: sheet.freezeCols }
+    if (before.rows === after.rows && before.cols === after.cols) return
+    this.history.push({
+      label: '冻结窗格',
+      undo: () => {
+        sheet.freezeRows = before.rows
+        sheet.freezeCols = before.cols
+        this.bump()
+      },
+      redo: () => {
+        sheet.freezeRows = after.rows
+        sheet.freezeCols = after.cols
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  setColWidth(col: number, width: number, auto = false): void {
+    const sheet = this.sheet
+    const before = sheet.colAxis.hasCustom(col) ? sheet.colAxis.size(col) : undefined
+    sheet.colAxis.setSize(col, width)
+    const after = sheet.colAxis.size(col)
+    if (before === after) return
+    this.history.push({
+      label: auto ? '自动列宽' : '调整列宽',
+      undo: () => {
+        if (before === undefined) sheet.colAxis.resetSize(col)
+        else sheet.colAxis.setSize(col, before)
+        this.bump()
+      },
+      redo: () => {
+        sheet.colAxis.setSize(col, after)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  setRowHeight(row: number, height: number, auto = false): void {
+    const sheet = this.sheet
+    const before = sheet.rowAxis.hasCustom(row) ? sheet.rowAxis.size(row) : undefined
+    sheet.rowAxis.setSize(row, height)
+    const after = sheet.rowAxis.size(row)
+    if (before === after) return
+    this.history.push({
+      label: auto ? '自动行高' : '调整行高',
+      undo: () => {
+        if (before === undefined) sheet.rowAxis.resetSize(row)
+        else sheet.rowAxis.setSize(row, before)
+        this.bump()
+      },
+      redo: () => {
+        sheet.rowAxis.setSize(row, after)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  // ------------------------------------------------------------------ 排序
+
+  sortRange(range: Range, byCol: number, asc: boolean): boolean {
+    const sheet = this.sheet
+    // 选区包含整列 / 整行时，按实际有内容的范围裁剪
+    const used = sheet.usedBounds()
+    const r1 = Math.max(0, Math.min(range.r1, used.maxRow))
+    const r2 = Math.max(0, Math.min(range.r2, used.maxRow))
+    const c1 = Math.max(0, Math.min(range.c1, used.maxCol))
+    const c2 = Math.max(0, Math.min(range.c2, used.maxCol))
+    let effective: Range = { r1, c1, r2, c2 }
+    let rowCount = effective.r2 - effective.r1 + 1
+    if (rowCount > 100_000) return false
+    if (rowCount <= 1) return true
+    const sortCol = byCol < c1 || byCol > c2 ? c1 : byCol
+    // 整列 / 整行选择：自动跳过顶部空行、标题行与表头，避免把表头排进数据里
+    const fullSpanRows = range.r1 === 0 && range.r2 >= MAX_ROWS - 1
+    if (fullSpanRows) {
+      let start = effective.r1
+      while (start <= effective.r2 && !sheet.get(start, sortCol)) start++
+      if (start <= effective.r2) effective = { ...effective, r1: start }
+      for (let step = 0; step < 3; step++) {
+        const first = sheet.get(effective.r1, sortCol)
+        if (!first || first.f !== undefined || typeof first.v !== 'string') break
+        const style = this.workbook.styles.get(first.s)
+        let numeric = 0
+        const end = Math.min(effective.r2, effective.r1 + 20)
+        for (let r = effective.r1 + 1; r <= end; r++) {
+          const value = this.computedValue(sheet, r, sortCol, sheet.get(r, sortCol) ?? undefined)
+          if (typeof value === 'number') numeric++
+        }
+        if (numeric >= 2 || style.bold || style.bg) {
+          effective = { ...effective, r1: effective.r1 + 1 }
+          continue
+        }
+        break
+      }
+      rowCount = effective.r2 - effective.r1 + 1
+      if (rowCount <= 1) return true
+    }
+    if (sheet.filterRange) this.clearFilter()
+    range = effective
+    const rows: Array<{ cells: Array<Cell | null>; value: number | string | boolean | null }> = []
+    for (let r = range.r1; r <= range.r2; r++) {
+      const cells: Array<Cell | null> = []
+      for (let c = range.c1; c <= range.c2; c++) cells.push(cloneCell(sheet.get(r, c)))
+      let value = this.computedValue(sheet, r, sortCol, sheet.get(r, sortCol) ?? undefined)
+      rows.push({ cells, value })
+    }
+    rows.sort((a, b) => {
+      const av = a.value
+      const bv = b.value
+      const aEmpty = av === null || av === undefined || av === ''
+      const bEmpty = bv === null || bv === undefined || bv === ''
+      if (aEmpty && bEmpty) return 0
+      if (aEmpty) return 1
+      if (bEmpty) return -1
+      let cmp: number
+      if (typeof av === 'number' && typeof bv === 'number') cmp = av - bv
+      else if (typeof av === 'number') cmp = -1
+      else if (typeof bv === 'number') cmp = 1
+      else cmp = String(av).localeCompare(String(bv), 'zh-CN', { numeric: true })
+      return asc ? cmp : -cmp
+    })
+    const edits: CellEdit[] = []
+    for (let i = 0; i < rows.length; i++) {
+      const r = range.r1 + i
+      for (let j = 0; j < rows[i].cells.length; j++) {
+        const c = range.c1 + j
+        const before = cloneCell(sheet.get(r, c))
+        const after = rows[i].cells[j]
+        if (!sameCell(before, after)) edits.push({ sheet, r, c, before, after })
+      }
+    }
+    if (!edits.length) return true
+    this.applyEdits(asc ? '升序排序' : '降序排序', edits)
+    return true
+  }
+
+  // ------------------------------------------------------------------ 筛选
+
+  /** 设置自动筛选区域（包含表头行） */
+  setFilter(range: Range): void {
+    const sheet = this.sheet
+    const normalized = normRange(range.r1, range.c1, range.r2, range.c2)
+    sheet.filterRange = normalized
+    sheet.filterConditions.clear()
+    sheet.rowAxis.clearHidden()
+    this.bump()
+  }
+
+  clearFilter(): void {
+    this.sheet.clearFilter()
+    this.bump()
+  }
+
+  setFilterCondition(col: number, values: Set<string> | null): void {
+    const sheet = this.sheet
+    if (!values) sheet.filterConditions.delete(col)
+    else sheet.filterConditions.set(col, values)
+    this.applyFilters()
+  }
+
+  /** 根据筛选条件隐藏 / 显示数据行 */
+  applyFilters(): void {
+    const sheet = this.sheet
+    const filter = sheet.filterRange
+    sheet.rowAxis.clearHidden()
+    if (!filter) {
+      this.bump()
+      return
+    }
+    if (sheet.filterConditions.size) {
+      for (let r = filter.r1 + 1; r <= filter.r2; r++) {
+        for (const [col, values] of sheet.filterConditions) {
+          if (col < filter.c1 || col > filter.c2) continue
+          const text = this.displayText(sheet, r, col)
+          if (!values.has(text)) {
+            sheet.rowAxis.setHidden(r, true)
+            break
+          }
+        }
+      }
+    }
+    this.bump()
+  }
+
+  // ------------------------------------------------------------------ 撤销 / 重做
+
+  undo(): void {
+    this.history.undo()
+    this.bump()
+  }
+
+  redo(): void {
+    this.history.redo()
+    this.bump()
+  }
+
+  // ------------------------------------------------------------------ 工作簿
+
+  setActiveSheet(id: string): void {
+    if (!this.workbook.sheetById(id)) return
+    this.activeSheetId = id
+    this.selection = {
+      ranges: [singleCellRange(0, 0)],
+      active: { r: 0, c: 0 },
+      anchor: { r: 0, c: 0 },
+    }
+    this.bump()
+  }
+
+  addSheet(): Sheet {
+    const sheet = this.workbook.addSheet()
+    this.engine.registerSheet(sheet)
+    this.activeSheetId = sheet.id
+    this.selection = {
+      ranges: [singleCellRange(0, 0)],
+      active: { r: 0, c: 0 },
+      anchor: { r: 0, c: 0 },
+    }
+    this.documentChanged()
+    this.bump()
+    return sheet
+  }
+
+  removeSheet(id: string): boolean {
+    const sheet = this.workbook.sheetById(id)
+    if (!sheet) return false
+    const removed = this.workbook.removeSheet(id)
+    if (!removed) return false
+    this.engine.unregisterSheet(sheet)
+    if (this.activeSheetId === id) {
+      this.activeSheetId = this.workbook.sheets[0].id
+      this.selection = {
+        ranges: [singleCellRange(0, 0)],
+        active: { r: 0, c: 0 },
+        anchor: { r: 0, c: 0 },
+      }
+    }
+    this.documentChanged()
+    this.bump()
+    return true
+  }
+
+  renameSheet(id: string, name: string): void {
+    const sheet = this.workbook.sheetById(id)
+    if (!sheet) return
+    const next = this.workbook.uniqueSheetName(name, id)
+    if (next === sheet.name) return
+    const before = sheet.name
+    sheet.name = next
+    this.engine.renameSheet(sheet, next)
+    this.history.push({
+      label: '重命名工作表',
+      undo: () => {
+        sheet.name = before
+        this.engine.renameSheet(sheet, before)
+        this.bump()
+      },
+      redo: () => {
+        sheet.name = next
+        this.engine.renameSheet(sheet, next)
+        this.bump()
+      },
+    })
+    this.bump()
+  }
+
+  moveSheet(from: number, to: number): void {
+    if (from === to) return
+    const sheets = this.workbook.sheets
+    if (from < 0 || from >= sheets.length) return
+    const [sheet] = sheets.splice(from, 1)
+    sheets.splice(clamp(to, 0, sheets.length), 0, sheet)
+    this.documentChanged()
+    this.bump()
+  }
+
+  setSheetColor(id: string, color: string | undefined): void {
+    const sheet = this.workbook.sheetById(id)
+    if (!sheet) return
+    sheet.color = color
+    this.documentChanged()
+    this.bump()
+  }
+
+  reset(workbook: Workbook, activeSheetId?: string): void {
+    this.engine.destroy()
+    this.engine = new FormulaEngine()
+    this.workbook = workbook
+    for (const sheet of workbook.sheets) this.engine.registerSheet(sheet)
+    this.activeSheetId = workbook.sheetById(activeSheetId ?? '')?.id ?? workbook.sheets[0].id
+    this.selection = {
+      ranges: [singleCellRange(0, 0)],
+      active: { r: 0, c: 0 },
+      anchor: { r: 0, c: 0 },
+    }
+    this.history.clear()
+    this.clipboard = null
+    this.cutRange = null
+    this.documentChanged()
+    this.bump()
+  }
+
+  /** 载入后确保所有含公式的表完成一次计算 */
+  syncAllFormulas(): void {
+    if (!this.workbookHasFormulas()) return
+    for (const sheet of this.workbook.sheets) this.engine.syncSheet(sheet)
+    this.bump()
+  }
+
+  // ------------------------------------------------------------------ 查找
+
+  findMatches(query: string, options: { caseSensitive?: boolean; wholeCell?: boolean } = {}): Array<{ sheetId: string; r: number; c: number }> {
+    const out: Array<{ sheetId: string; r: number; c: number }> = []
+    if (!query) return out
+    const needle = options.caseSensitive ? query : query.toLowerCase()
+    for (const sheet of this.workbook.sheets) {
+      for (const [k, cell] of sheet.cells) {
+        const text = this.displayText(sheet, keyRowSafe(k), keyCol(k))
+        if (!text) continue
+        const hay = options.caseSensitive ? text : text.toLowerCase()
+        const hit = options.wholeCell ? hay === needle : hay.includes(needle)
+        if (hit) out.push({ sheetId: sheet.id, r: keyRowSafe(k), c: keyCol(k) })
+      }
+    }
+    return out
+  }
+
+  labelOf(range: Range): string {
+    if (range.r1 === range.r2 && range.c1 === range.c2) return cellLabel(range.r1, range.c1)
+    return `${cellLabel(range.r1, range.c1)}:${cellLabel(range.r2, range.c2)}`
+  }
+}
+
+function keyRowSafe(k: number): number {
+  return Math.floor(k / MAX_COLS)
+}

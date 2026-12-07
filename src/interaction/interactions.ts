@@ -1,0 +1,732 @@
+import type { GridRenderer } from '../render/renderer'
+import { getModel, isClipboardFallbackActive, useEditorStore } from '../store/editorStore'
+import { MAX_COLS, MAX_ROWS, clamp, normRange, singleCellRange } from '../core/types'
+import type { Pos, Range } from '../core/types'
+
+type DragState =
+  | { kind: 'select'; pointerId: number }
+  | { kind: 'fill'; pointerId: number; source: Range; preview: Range | null }
+  | { kind: 'paint'; pointerId: number; anchor: Pos }
+  | { kind: 'colSelect'; pointerId: number; anchor: number }
+  | { kind: 'rowSelect'; pointerId: number; anchor: number }
+  | {
+      kind: 'colResize'
+      pointerId: number
+      col: number
+      startX: number
+      initialSize: number
+      size: number
+    }
+  | {
+      kind: 'rowResize'
+      pointerId: number
+      row: number
+      startY: number
+      initialSize: number
+      size: number
+    }
+  | { kind: 'hScroll'; pointerId: number }
+  | { kind: 'vScroll'; pointerId: number }
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable ||
+    target.closest('[data-editor-overlay]') !== null
+  )
+}
+
+export class EditorInteractions {
+  private canvas: HTMLCanvasElement
+  private renderer: GridRenderer
+  private drag: DragState | null = null
+  private detachFns: Array<() => void> = []
+
+  constructor(canvas: HTMLCanvasElement, renderer: GridRenderer) {
+    this.canvas = canvas
+    this.renderer = renderer
+  }
+
+  attach(): () => void {
+    const onPointerDown = (e: PointerEvent) => this.handlePointerDown(e)
+    const onPointerMove = (e: PointerEvent) => this.handlePointerMove(e)
+    const onPointerUp = (e: PointerEvent) => this.handlePointerUp(e)
+    const onDblClick = (e: MouseEvent) => this.handleDoubleClick(e)
+    const onWheel = (e: WheelEvent) => this.handleWheel(e)
+    const onContext = (e: MouseEvent) => this.handleContextMenu(e)
+    const onKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e)
+    const onCopy = (e: ClipboardEvent) => {
+      if (isClipboardFallbackActive()) return
+      if (isEditableTarget(e.target)) return
+      e.preventDefault()
+      useEditorStore.getState().copySelection(false)
+    }
+    const onCut = (e: ClipboardEvent) => {
+      if (isClipboardFallbackActive()) return
+      if (isEditableTarget(e.target)) return
+      e.preventDefault()
+      useEditorStore.getState().copySelection(true)
+    }
+    const onPaste = (e: ClipboardEvent) => {
+      if (isEditableTarget(e.target)) return
+      const text = e.clipboardData?.getData('text/plain') ?? ''
+      if (!text) return
+      e.preventDefault()
+      useEditorStore.getState().pasteFromText(text)
+    }
+    const onBlur = () => {
+      this.drag = null
+    }
+
+    this.canvas.addEventListener('pointerdown', onPointerDown)
+    this.canvas.addEventListener('pointermove', onPointerMove)
+    this.canvas.addEventListener('pointerup', onPointerUp)
+    this.canvas.addEventListener('pointercancel', onPointerUp)
+    this.canvas.addEventListener('dblclick', onDblClick)
+    this.canvas.addEventListener('wheel', onWheel, { passive: false })
+    this.canvas.addEventListener('contextmenu', onContext)
+    this.canvas.addEventListener('blur', onBlur)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('copy', onCopy)
+    window.addEventListener('cut', onCut)
+    window.addEventListener('paste', onPaste)
+
+    this.detachFns = [
+      () => this.canvas.removeEventListener('pointerdown', onPointerDown),
+      () => this.canvas.removeEventListener('pointermove', onPointerMove),
+      () => this.canvas.removeEventListener('pointerup', onPointerUp),
+      () => this.canvas.removeEventListener('pointercancel', onPointerUp),
+      () => this.canvas.removeEventListener('dblclick', onDblClick),
+      () => this.canvas.removeEventListener('wheel', onWheel),
+      () => this.canvas.removeEventListener('contextmenu', onContext),
+      () => this.canvas.removeEventListener('blur', onBlur),
+      () => window.removeEventListener('keydown', onKeyDown),
+      () => window.removeEventListener('copy', onCopy),
+      () => window.removeEventListener('cut', onCut),
+      () => window.removeEventListener('paste', onPaste),
+    ]
+    return () => this.detach()
+  }
+
+  detach(): void {
+    for (const fn of this.detachFns) fn()
+    this.detachFns = []
+    this.drag = null
+  }
+
+  private local(e: MouseEvent | PointerEvent): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect()
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top }
+  }
+
+  private handlePointerDown(e: PointerEvent): void {
+    if (e.button !== 0) return
+    const store = useEditorStore.getState()
+    const model = getModel()
+    const { x, y } = this.local(e)
+    store.closeContextMenu()
+    this.canvas.focus()
+
+    if (store.edit) store.commitEdit('none')
+    if (store.formatPainter) {
+      const paintHit = this.renderer.hitTest(x, y)
+      if (paintHit.kind === 'body') {
+        const pos = model.normalizePos(paintHit.r, paintHit.c)
+        model.setSelection(pos.r, pos.c)
+        this.drag = { kind: 'paint', pointerId: e.pointerId, anchor: pos }
+        this.canvas.setPointerCapture(e.pointerId)
+        e.preventDefault()
+        return
+      }
+    }
+
+    const resizeCol = this.renderer.colResizeAt(x, y)
+    if (resizeCol !== null) {
+      const size = model.sheet.colAxis.size(resizeCol)
+      this.drag = {
+        kind: 'colResize',
+        pointerId: e.pointerId,
+        col: resizeCol,
+        startX: x,
+        initialSize: size,
+        size,
+      }
+      this.canvas.setPointerCapture(e.pointerId)
+      e.preventDefault()
+      return
+    }
+    const resizeRow = this.renderer.rowResizeAt(x, y)
+    if (resizeRow !== null) {
+      const size = model.sheet.rowAxis.size(resizeRow)
+      this.drag = {
+        kind: 'rowResize',
+        pointerId: e.pointerId,
+        row: resizeRow,
+        startY: y,
+        initialSize: size,
+        size,
+      }
+      this.canvas.setPointerCapture(e.pointerId)
+      e.preventDefault()
+      return
+    }
+
+    if (this.renderer.fillHandleAt(x, y) && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      this.drag = {
+        kind: 'fill',
+        pointerId: e.pointerId,
+        source: model.primaryRange,
+        preview: null,
+      }
+      this.canvas.setPointerCapture(e.pointerId)
+      e.preventDefault()
+      return
+    }
+
+    const hit = this.renderer.hitTest(x, y)
+    const filterCol = this.renderer.filterButtonAt(x, y)
+    if (filterCol !== null) {
+      store.openFilterMenu(filterCol, e.clientX, e.clientY)
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
+    switch (hit.kind) {
+      case 'corner':
+        model.selectAll()
+        break
+      case 'colHeader': {
+        if (e.shiftKey) {
+          const anchor = model.selection.active.c
+          model.selectCols(Math.min(anchor, hit.c), Math.max(anchor, hit.c))
+        } else if (e.ctrlKey || e.metaKey) {
+          model.selectRange({ r1: 0, c1: hit.c, r2: MAX_ROWS - 1, c2: hit.c }, { add: true })
+        } else {
+          model.selectCols(hit.c, hit.c)
+          this.drag = { kind: 'colSelect', pointerId: e.pointerId, anchor: hit.c }
+          this.canvas.setPointerCapture(e.pointerId)
+        }
+        break
+      }
+      case 'rowHeader': {
+        if (e.shiftKey) {
+          const anchor = model.selection.active.r
+          model.selectRows(Math.min(anchor, hit.r), Math.max(anchor, hit.r))
+        } else if (e.ctrlKey || e.metaKey) {
+          model.selectRange({ r1: hit.r, c1: 0, r2: hit.r, c2: MAX_COLS - 1 }, { add: true })
+        } else {
+          model.selectRows(hit.r, hit.r)
+          this.drag = { kind: 'rowSelect', pointerId: e.pointerId, anchor: hit.r }
+          this.canvas.setPointerCapture(e.pointerId)
+        }
+        break
+      }
+      case 'hScrollbar': {
+        this.drag = { kind: 'hScroll', pointerId: e.pointerId }
+        this.canvas.setPointerCapture(e.pointerId)
+        this.renderer.scrollFromHScrollbar(x)
+        break
+      }
+      case 'vScrollbar': {
+        this.drag = { kind: 'vScroll', pointerId: e.pointerId }
+        this.canvas.setPointerCapture(e.pointerId)
+        this.renderer.scrollFromVScrollbar(y)
+        break
+      }
+      case 'body': {
+        const pos = model.normalizePos(hit.r, hit.c)
+        if (e.shiftKey) {
+          model.setSelection(pos.r, pos.c, { extend: true })
+        } else if (e.ctrlKey || e.metaKey) {
+          model.setSelection(pos.r, pos.c, { add: true })
+        } else {
+          model.setSelection(pos.r, pos.c)
+        }
+        this.drag = { kind: 'select', pointerId: e.pointerId }
+        this.canvas.setPointerCapture(e.pointerId)
+        break
+      }
+      default:
+        break
+    }
+    this.renderer.requestDraw()
+  }
+
+  private handlePointerMove(e: PointerEvent): void {
+    const { x, y } = this.local(e)
+    const store = useEditorStore.getState()
+    const model = getModel()
+
+    if (!this.drag) {
+      if (store.formatPainter) {
+        const hit = this.renderer.hitTest(x, y)
+        this.canvas.style.cursor = hit.kind === 'body' ? 'copy' : 'default'
+        this.renderer.hoverResize = null
+        this.renderer.requestDraw()
+        return
+      }
+      const resizeCol = this.renderer.colResizeAt(x, y)
+      const resizeRow = resizeCol === null ? this.renderer.rowResizeAt(x, y) : null
+      const prevHover = this.renderer.hoverResize
+      if (resizeCol !== null) {
+        this.canvas.style.cursor = 'col-resize'
+        this.renderer.hoverResize = { axis: 'col', index: resizeCol }
+      } else if (resizeRow !== null) {
+        this.canvas.style.cursor = 'row-resize'
+        this.renderer.hoverResize = { axis: 'row', index: resizeRow }
+      } else {
+        const hit = this.renderer.hitTest(x, y)
+        this.renderer.hoverResize = null
+        if (hit.kind === 'body') {
+          this.renderer.hoverCell = { r: hit.r, c: hit.c }
+          this.canvas.style.cursor = this.renderer.fillHandleAt(x, y) ? 'crosshair' : 'cell'
+        } else {
+          this.renderer.hoverCell = null
+          this.canvas.style.cursor = hit.kind === 'colHeader' || hit.kind === 'rowHeader' ? 'default' : 'default'
+        }
+      }
+      if (prevHover !== this.renderer.hoverResize) this.renderer.requestDraw()
+      return
+    }
+
+    switch (this.drag.kind) {
+      case 'select': {
+        this.autoScroll(x, y)
+        const r = this.renderer.rowAt(y)
+        const c = this.renderer.colAt(x)
+        if (r !== null && c !== null) {
+          model.setSelection(r, c, { extend: true })
+        }
+        break
+      }
+      case 'fill': {
+        this.autoScroll(x, y)
+        const r = this.renderer.rowAt(y) ?? 0
+        const c = this.renderer.colAt(x) ?? 0
+        const preview = this.fillTarget(this.drag.source, r, c)
+        this.drag.preview = preview
+        this.renderer.fillPreview = preview
+        this.renderer.requestDraw()
+        break
+      }
+      case 'paint': {
+        this.autoScroll(x, y)
+        const r = this.renderer.rowAt(y)
+        const c = this.renderer.colAt(x)
+        if (r !== null && c !== null) {
+          model.setSelection(r, c, { extend: true })
+        }
+        break
+      }
+      case 'colSelect': {
+        if (x < 52 + 24) this.renderer.scrollBy(-24, 0)
+        else if (x > this.renderer.width - 24) this.renderer.scrollBy(24, 0)
+        const c = this.renderer.colAt(Math.max(52, Math.min(x, this.renderer.width - 2)))
+        if (c !== null) {
+          model.selectCols(
+            Math.min(this.drag.anchor, c),
+            Math.max(this.drag.anchor, c),
+          )
+        }
+        break
+      }
+      case 'rowSelect': {
+        if (y < 30 + 24) this.renderer.scrollBy(0, -24)
+        else if (y > this.renderer.height - 24) this.renderer.scrollBy(0, 24)
+        const r = this.renderer.rowAt(Math.max(30, Math.min(y, this.renderer.height - 2)))
+        if (r !== null) {
+          model.selectRows(
+            Math.min(this.drag.anchor, r),
+            Math.max(this.drag.anchor, r),
+          )
+        }
+        break
+      }
+      case 'colResize': {
+        const delta = (x - this.drag.startX) / this.renderer.zoom
+        const size = clamp(Math.round(this.drag.initialSize + delta), 24, 2000)
+        this.drag.size = size
+        this.renderer.resizeGuide = {
+          axis: 'col',
+          index: this.drag.col,
+          pos: this.renderer.colX(this.drag.col) + size * this.renderer.zoom,
+          label: `${size} px`,
+        }
+        this.renderer.requestDraw()
+        break
+      }
+      case 'rowResize': {
+        const delta = (y - this.drag.startY) / this.renderer.zoom
+        const size = clamp(Math.round(this.drag.initialSize + delta), 18, 1000)
+        this.drag.size = size
+        this.renderer.resizeGuide = {
+          axis: 'row',
+          index: this.drag.row,
+          pos: this.renderer.rowY(this.drag.row) + size * this.renderer.zoom,
+          label: `${size} px`,
+        }
+        this.renderer.requestDraw()
+        break
+      }
+      case 'hScroll':
+        this.renderer.scrollFromHScrollbar(x)
+        break
+      case 'vScroll':
+        this.renderer.scrollFromVScrollbar(y)
+        break
+    }
+    void store
+  }
+
+  private handlePointerUp(e: PointerEvent): void {
+    const drag = this.drag
+    this.drag = null
+    if (!drag) return
+    const store = useEditorStore.getState()
+    try {
+      this.canvas.releasePointerCapture(e.pointerId)
+    } catch {
+      // ignore
+    }
+    if (drag.kind === 'fill') {
+      this.renderer.fillPreview = null
+      const preview = drag.preview
+      if (preview && (preview.r1 <= preview.r2 && preview.c1 <= preview.c2)) {
+        store.autoFill(preview)
+      }
+      this.renderer.requestDraw()
+    } else if (drag.kind === 'paint') {
+      store.applyFormatPainterRange(getModel().primaryRange)
+      this.renderer.requestDraw()
+    } else if (drag.kind === 'colResize') {
+      this.renderer.resizeGuide = null
+      store.setColWidth(drag.col, drag.size)
+    } else if (drag.kind === 'rowResize') {
+      this.renderer.resizeGuide = null
+      store.setRowHeight(drag.row, drag.size)
+    }
+    this.renderer.requestDraw()
+  }
+
+  private fillTarget(source: Range, r: number, c: number): Range | null {
+    const downDist = r > source.r2 ? r - source.r2 : 0
+    const upDist = r < source.r1 ? source.r1 - r : 0
+    const rightDist = c > source.c2 ? c - source.c2 : 0
+    const leftDist = c < source.c1 ? source.c1 - c : 0
+    const vertical = downDist + upDist
+    const horizontal = rightDist + leftDist
+    if (vertical === 0 && horizontal === 0) return null
+    if (vertical >= horizontal) {
+      if (downDist > 0) return { r1: source.r2 + 1, c1: source.c1, r2: r, c2: source.c2 }
+      return { r1: r, c1: source.c1, r2: source.r1 - 1, c2: source.c2 }
+    }
+    if (rightDist > 0) return { r1: source.r1, c1: source.c2 + 1, r2: source.r2, c2: c }
+    return { r1: source.r1, c1: c, r2: source.r2, c2: source.c1 - 1 }
+  }
+
+  private autoScroll(x: number, y: number): void {
+    const edge = 26
+    let dx = 0
+    let dy = 0
+    if (x < 52 + edge) dx = -24
+    else if (x > this.renderer.width - edge) dx = 24
+    if (y < 30 + edge) dy = -24
+    else if (y > this.renderer.height - edge) dy = 24
+    if (dx || dy) this.renderer.scrollBy(dx, dy)
+  }
+
+  private handleDoubleClick(e: MouseEvent): void {
+    const { x, y } = this.local(e)
+    const store = useEditorStore.getState()
+    const col = this.renderer.colResizeAt(x, y)
+    if (col !== null) {
+      store.autoFitColumn(col)
+      return
+    }
+    const row = this.renderer.rowResizeAt(x, y)
+    if (row !== null) {
+      store.autoFitRow(row)
+      return
+    }
+    const hit = this.renderer.hitTest(x, y)
+    if (hit.kind === 'body') {
+      store.startEdit(hit.r, hit.c)
+    }
+  }
+
+  private handleWheel(e: WheelEvent): void {
+    const store = useEditorStore.getState()
+    if (store.edit) return
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault()
+      const delta = e.deltaY > 0 ? -0.1 : 0.1
+      store.setZoom(this.renderer.zoom + delta)
+      return
+    }
+    e.preventDefault()
+    if (store.contextMenu) store.closeContextMenu()
+    const factor = e.deltaMode === 1 ? 22 : e.deltaMode === 2 ? this.renderer.height : 1
+    if (e.shiftKey && e.deltaX === 0) {
+      this.renderer.scrollBy(e.deltaY * factor, 0)
+    } else {
+      this.renderer.scrollBy(e.deltaX * factor, e.deltaY * factor)
+    }
+  }
+
+  private handleContextMenu(e: MouseEvent): void {
+    e.preventDefault()
+    const { x, y } = this.local(e)
+    const hit = this.renderer.hitTest(x, y)
+    if (hit.kind === 'body') {
+      const model = getModel()
+      if (!model.isSelected(hit.r, hit.c)) {
+        model.setSelection(hit.r, hit.c)
+      }
+    }
+    useEditorStore.getState().openContextMenu(e.clientX, e.clientY)
+  }
+
+  private jump(from: Pos, dr: number, dc: number): Pos {
+    const sheet = getModel().sheet
+    const startFilled = Boolean(sheet.get(from.r, from.c))
+    let r = from.r
+    let c = from.c
+    for (let i = 0; i < 20_000; i++) {
+      const nr = r + dr
+      const nc = c + dc
+      if (nr < 0 || nc < 0 || nr >= MAX_ROWS || nc >= MAX_COLS) break
+      const filled = Boolean(sheet.get(nr, nc))
+      if (startFilled) {
+        if (!filled) break
+      } else if (filled) {
+        r = nr
+        c = nc
+        break
+      }
+      r = nr
+      c = nc
+    }
+    if (sheet.rowAxis.isHidden(r)) {
+      r = sheet.rowAxis.nextVisible(r)
+    }
+    return { r, c }
+  }
+
+  private handleKeyDown(e: KeyboardEvent): void {
+    if (isEditableTarget(e.target)) return
+    const store = useEditorStore.getState()
+    const model = getModel()
+    if (!store.ready) return
+    const mod = e.ctrlKey || e.metaKey
+    const active = model.selection.active
+
+    if (e.key === 'Escape') {
+      if (store.contextMenu) store.closeContextMenu()
+      else if (store.filterMenu) store.closeFilterMenu()
+      else if (store.compare) store.closeCompare()
+      else if (store.find.open) store.closeFind()
+      else if (store.formatPainter) store.toggleFormatPainter()
+      else if (model.cutRange) {
+        model.cutRange = null
+        this.renderer.requestDraw()
+      }
+      e.preventDefault()
+      return
+    }
+
+    if (store.find.open && !mod) {
+      // 查找框打开时把输入让给对话框
+      if (e.key !== 'Escape') return
+    }
+
+    const move = (dr: number, dc: number, extend = false) => {
+      store.moveActive(dr, dc, extend)
+      e.preventDefault()
+    }
+
+    switch (e.key) {
+      case 'ArrowUp':
+        if (mod) {
+          const target = this.jump(active, -1, 0)
+          model.setSelection(target.r, target.c, { extend: e.shiftKey })
+          this.renderer.ensureVisible(target.r, target.c)
+        } else move(-1, 0, e.shiftKey)
+        return
+      case 'ArrowDown':
+        if (mod) {
+          const target = this.jump(active, 1, 0)
+          model.setSelection(target.r, target.c, { extend: e.shiftKey })
+          this.renderer.ensureVisible(target.r, target.c)
+        } else move(1, 0, e.shiftKey)
+        return
+      case 'ArrowLeft':
+        if (mod) {
+          const target = this.jump(active, 0, -1)
+          model.setSelection(target.r, target.c, { extend: e.shiftKey })
+          this.renderer.ensureVisible(target.r, target.c)
+        } else move(0, -1, e.shiftKey)
+        return
+      case 'ArrowRight':
+        if (mod) {
+          const target = this.jump(active, 0, 1)
+          model.setSelection(target.r, target.c, { extend: e.shiftKey })
+          this.renderer.ensureVisible(target.r, target.c)
+        } else move(0, 1, e.shiftKey)
+        return
+      case 'Tab':
+        move(0, e.shiftKey ? -1 : 1)
+        return
+      case 'Enter':
+        if (mod) return
+        move(e.shiftKey ? -1 : 1, 0)
+        return
+      case 'Home':
+        if (mod) {
+          model.setSelection(0, 0, { extend: e.shiftKey })
+          this.renderer.scrollToCell(0, 0)
+        } else {
+          move(0, -active.c, e.shiftKey)
+        }
+        e.preventDefault()
+        return
+      case 'End':
+        if (mod) {
+          const bounds = model.sheet.usedBounds()
+          const r = Math.max(0, bounds.maxRow)
+          const c = Math.max(0, bounds.maxCol)
+          model.setSelection(r, c, { extend: e.shiftKey })
+          this.renderer.ensureVisible(r, c)
+          e.preventDefault()
+        }
+        return
+      case 'PageDown': {
+        const rows = Math.max(1, this.renderer.visibleRows().length - 1)
+        move(rows, 0, e.shiftKey)
+        return
+      }
+      case 'PageUp': {
+        const rows = Math.max(1, this.renderer.visibleRows().length - 1)
+        move(-rows, 0, e.shiftKey)
+        return
+      }
+      case 'F2':
+        store.startEdit(active.r, active.c)
+        e.preventDefault()
+        return
+      case 'Delete':
+      case 'Backspace':
+        store.clearSelection(false)
+        e.preventDefault()
+        return
+      case ' ':
+        if (e.shiftKey) {
+          model.selectRows(active.r, active.r)
+          e.preventDefault()
+          return
+        }
+        if (mod) {
+          model.selectCols(active.c, active.c)
+          e.preventDefault()
+          return
+        }
+        break
+      case 'Escape':
+        return
+    }
+
+    if (mod) {
+      switch (e.key.toLowerCase()) {
+        case 'a':
+          store.selectAll()
+          e.preventDefault()
+          return
+        case 'c':
+          store.copySelection(false)
+          e.preventDefault()
+          return
+        case 'x':
+          store.copySelection(true)
+          e.preventDefault()
+          return
+        case 'v':
+          // 交给 paste 事件处理，避免拿不到剪贴板权限
+          return
+        case 'z':
+          if (e.shiftKey) store.redo()
+          else store.undo()
+          e.preventDefault()
+          return
+        case 'y':
+          store.redo()
+          e.preventDefault()
+          return
+        case 'b':
+          store.toggleInline('bold')
+          e.preventDefault()
+          return
+        case 'i':
+          store.toggleInline('italic')
+          e.preventDefault()
+          return
+        case 'u':
+          store.toggleInline('underline')
+          e.preventDefault()
+          return
+        case 'f':
+          store.openFind()
+          e.preventDefault()
+          return
+        case 's':
+          store.saveNow()
+          e.preventDefault()
+          return
+        case 'd':
+          store.fillDown()
+          e.preventDefault()
+          return
+        case 'r':
+          store.fillRight()
+          e.preventDefault()
+          return
+        case 'home': {
+          model.setSelection(0, 0, { extend: e.shiftKey })
+          this.renderer.scrollToCell(0, 0)
+          e.preventDefault()
+          return
+        }
+        case '=':
+        case '+':
+          store.setZoom(this.renderer.zoom + 0.1)
+          e.preventDefault()
+          return
+        case '-':
+          store.setZoom(this.renderer.zoom - 0.1)
+          e.preventDefault()
+          return
+        case '0':
+          store.setZoom(1)
+          e.preventDefault()
+          return
+      }
+    }
+
+    if (!mod && !e.altKey && e.key.length === 1) {
+      store.startEdit(active.r, active.c, e.key)
+      e.preventDefault()
+    }
+
+    if (mod && e.key.startsWith('Arrow')) {
+      e.preventDefault()
+    }
+  }
+}
+
+export function rectForCell(renderer: GridRenderer, r: number, c: number) {
+  return renderer.cellRect(r, c)
+}
+
+export { singleCellRange, normRange }

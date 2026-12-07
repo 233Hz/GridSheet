@@ -1,0 +1,53 @@
+import { describe, expect, it } from 'vitest'
+import { Workbook } from './workbook'
+import { EditorModel } from './model'
+import { decodeDoc, encodeDoc, serializeWorkbook, workbookFromDoc } from './serialize'
+
+describe('序列化 / 反序列化', () => {
+  it('保留单元格、样式、合并、冻结与尺寸', () => {
+    const workbook = new Workbook(false)
+    const sheet = workbook.addSheet('数据')
+    const style = workbook.styles.intern({ bold: true, bg: '#ffeeaa', numFmt: 'percent' })
+    sheet.setRaw(0, 0, { v: '标题', s: style })
+    sheet.setRaw(1, 1, { v: 0.25, s: style })
+    sheet.setRaw(2, 1, { f: 'B2*2' })
+    sheet.addMerge({ r1: 0, c1: 0, r2: 0, c2: 2 })
+    sheet.freezeRows = 1
+    sheet.freezeCols = 1
+    sheet.colAxis.setSize(1, 180)
+    sheet.rowAxis.setSize(0, 44)
+    const model = new EditorModel(workbook)
+
+    const doc = serializeWorkbook(workbook, sheet.id)
+    expect(doc.sheets[0].cells).toHaveLength(3)
+
+    const restoredWorkbook = workbookFromDoc(doc)
+    const restored = restoredWorkbook.sheets[0]
+    expect(restored.name).toBe('数据')
+    expect(restored.get(0, 0)?.v).toBe('标题')
+    expect(restored.get(2, 1)?.f).toBe('B2*2')
+    expect(restored.merges).toEqual([{ r1: 0, c1: 0, r2: 0, c2: 2 }])
+    expect(restored.freezeRows).toBe(1)
+    expect(restored.freezeCols).toBe(1)
+    expect(restored.colAxis.size(1)).toBe(180)
+    expect(restored.rowAxis.size(0)).toBe(44)
+    const restoredStyle = restoredWorkbook.styles.get(restored.get(0, 0)?.s)
+    expect(restoredStyle.bold).toBe(true)
+    expect(restoredStyle.numFmt).toBe('percent')
+
+    const restoredModel = new EditorModel(restoredWorkbook)
+    restoredModel.syncAllFormulas()
+    expect(restoredModel.displayText(restored, 1, 1)).toBe('25.00%')
+    expect(restoredModel.displayText(restored, 2, 1)).toBe('0.5')
+  })
+
+  it('gzip 编码可还原', () => {
+    const workbook = new Workbook(true)
+    workbook.sheets[0].setRaw(0, 0, { v: 'hello' })
+    const doc = serializeWorkbook(workbook, workbook.sheets[0].id)
+    const bytes = encodeDoc(doc)
+    expect(bytes.length).toBeGreaterThan(0)
+    const decoded = decodeDoc(bytes)
+    expect(decoded.sheets[0].cells[0][2]).toBe('hello')
+  })
+})

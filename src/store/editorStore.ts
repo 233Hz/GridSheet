@@ -1,0 +1,1420 @@
+import { create } from 'zustand'
+import { EditorModel } from '../core/model'
+import type { CellDraft } from '../core/model'
+import type { Cell, CellStyle, NumberFormatId, Range, Selection } from '../core/types'
+import {
+  MAX_COLS,
+  MAX_ROWS,
+  cellLabel,
+  clamp,
+  colLabel,
+  normRange,
+  parseCellLabel,
+  singleCellRange,
+} from '../core/types'
+import { Workbook } from '../core/workbook'
+import { createSampleWorkbook } from '../core/sample'
+import { createBenchmarkWorkbook } from '../core/benchmark'
+import { computeFill } from '../core/fill'
+import { translateFormula } from '../core/fill'
+import {
+  captureRange,
+  parseDelimited,
+  rangeToHTML,
+  rangeToTSV,
+} from '../core/clipboard'
+import { mergeStyle } from '../core/style'
+import { parseInput } from '../core/format'
+import { GridRenderer } from '../render/renderer'
+import { readGridTheme } from '../render/theme'
+import { AutoSaver } from '../persistence/autosave'
+import type { LoadedDocument, SaveState } from '../persistence/autosave'
+import { exportCSV as buildCSV, importCSV } from '../io/csv'
+import { downloadFile } from '../io/download'
+
+export type ThemeName = 'light' | 'dark'
+
+export interface EditSession {
+  r: number
+  c: number
+  value: string
+  initial: string
+  source: 'cell' | 'formula-bar'
+}
+
+export interface FindState {
+  open: boolean
+  query: string
+  replace: string
+  caseSensitive: boolean
+  wholeCell: boolean
+  matches: Array<{ sheetId: string; r: number; c: number }>
+  index: number
+  showAll: boolean
+}
+
+export interface FilterMenuValue {
+  value: string
+  count: number
+}
+
+export interface FilterMenuState {
+  col: number
+  x: number
+  y: number
+  values: FilterMenuValue[]
+  selected: string[]
+  search: string
+  truncated: boolean
+}
+
+export interface CompareDiff {
+  r: number
+  c: number
+  aRef: string
+  bRef: string
+  aValue: string
+  bValue: string
+}
+
+export interface CompareState {
+  open: boolean
+  a: Range
+  b: Range
+  diffs: CompareDiff[]
+  diffCount: number
+  equal: boolean
+}
+
+export interface EditorState {
+  rev: number
+  ready: boolean
+  activeSheetId: string
+  selection: Selection
+  zoom: number
+  theme: ThemeName
+  edit: EditSession | null
+  saveState: SaveState
+  loading: string | null
+  toast: { id: number; text: string } | null
+  find: FindState
+  contextMenu: { x: number; y: number } | null
+  formatPainter: CellStyle | null
+  filterMenu: FilterMenuState | null
+  compare: CompareState | null
+
+  // 选区 / 导航
+  selectCell: (r: number, c: number, opts?: { extend?: boolean; add?: boolean }) => void
+  selectFullRange: (range: Range, opts?: { add?: boolean }) => void
+  selectCols: (c1: number, c2: number) => void
+  selectRows: (r1: number, r2: number) => void
+  selectAll: () => void
+  jumpTo: (label: string) => void
+  moveActive: (dr: number, dc: number, extend?: boolean) => void
+  setZoom: (zoom: number) => void
+  toggleTheme: () => void
+
+  // 编辑
+  startEdit: (r: number, c: number, seed?: string, source?: 'cell' | 'formula-bar') => void
+  updateEdit: (value: string) => void
+  commitEdit: (move?: 'down' | 'up' | 'left' | 'right' | 'none') => void
+  cancelEdit: () => void
+
+  // 剪贴板
+  copySelection: (cut?: boolean) => void
+  pasteFromText: (text: string) => void
+  clearSelection: (all?: boolean) => void
+  fillDown: () => void
+  fillRight: () => void
+  autoFill: (target: Range) => void
+
+  // 格式
+  toggleInline: (prop: 'bold' | 'italic' | 'underline' | 'strike') => void
+  setStylePatch: (patch: Partial<CellStyle>, label?: string) => void
+  setNumberFormat: (fmt: NumberFormatId) => void
+  applyBorder: (mode: 'all' | 'outer' | 'none' | 'top' | 'bottom' | 'left' | 'right') => void
+  clearFormatting: () => void
+  toggleFormatPainter: () => void
+  applyFormatPainterAt: (r: number, c: number) => boolean
+  applyFormatPainterRange: (range: Range) => void
+  setTextColor: (color: string | undefined) => void
+  setFillColor: (color: string | undefined) => void
+  mergeCells: () => void
+  unmergeCells: () => void
+  setColWidth: (col: number, width: number) => void
+  setRowHeight: (row: number, height: number) => void
+  autoFitColumn: (col: number) => void
+  autoFitRow: (row: number) => void
+  freezeAtActive: () => void
+  freezeFirstRow: () => void
+  unfreeze: () => void
+
+  // 结构 / 数据
+  insertRows: (where: 'above' | 'below') => void
+  insertCols: (where: 'left' | 'right') => void
+  deleteRows: () => void
+  deleteCols: () => void
+  sortSelection: (asc: boolean) => void
+  undo: () => void
+  redo: () => void
+
+  // 筛选
+  toggleFilter: () => void
+  openFilterMenu: (col: number, x: number, y: number) => void
+  updateFilterMenu: (patch: Partial<Pick<FilterMenuState, 'selected' | 'search'>>) => void
+  setFilterAll: () => void
+  applyFilterMenu: () => void
+  clearColumnFilter: () => void
+  closeFilterMenu: () => void
+
+  // 区域对比
+  compareSelections: () => void
+  closeCompare: () => void
+
+  // 工作表
+  addSheet: () => void
+  removeSheet: (id: string) => void
+  renameSheet: (id: string, name: string) => void
+  reorderSheet: (from: number, to: number) => void
+  setSheetColor: (id: string, color: string | undefined) => void
+  selectSheet: (id: string) => void
+
+  // 文件
+  newBlank: () => void
+  loadSample: () => void
+  generateBenchmark: () => void
+  openXlsxBuffer: (buffer: ArrayBuffer, fileName: string) => void
+  importCsvText: (text: string, fileName: string) => void
+  exportXlsxFile: () => void
+  exportCsvFile: () => void
+  saveNow: () => void
+
+  // 查找
+  openFind: () => void
+  closeFind: () => void
+  updateFind: (patch: Partial<FindState>) => void
+  findNext: (dir?: 1 | -1) => void
+  toggleFindAll: () => void
+  gotoFindMatch: (index: number) => void
+  replaceCurrent: () => void
+  replaceAll: () => void
+
+  // 菜单 / 提示
+  openContextMenu: (x: number, y: number) => void
+  closeContextMenu: () => void
+  notify: (text: string) => void
+}
+
+let modelRef: EditorModel | null = null
+let rendererRef: GridRenderer | null = null
+let autosaver: AutoSaver | null = null
+let toastSeq = 0
+let clipboardFallback = false
+let autosaveSuspended = false
+
+/** 内部 execCommand('copy') 执行期间，避免 copy 事件处理器递归调用 */
+export function isClipboardFallbackActive(): boolean {
+  return clipboardFallback
+}
+
+export function getModel(): EditorModel {
+  if (!modelRef) throw new Error('编辑器尚未初始化')
+  return modelRef
+}
+
+export function setRenderer(renderer: GridRenderer | null): void {
+  rendererRef = renderer
+}
+
+export function getRenderer(): GridRenderer | null {
+  return rendererRef
+}
+
+function initialTheme(): ThemeName {
+  try {
+    const saved = localStorage.getItem('gridsheet:theme')
+    if (saved === 'light' || saved === 'dark') return saved
+    if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) return 'dark'
+  } catch {
+    // ignore
+  }
+  return 'light'
+}
+
+function applyThemeToDom(theme: ThemeName): void {
+  document.documentElement.dataset.theme = theme
+  try {
+    localStorage.setItem('gridsheet:theme', theme)
+  } catch {
+    // ignore
+  }
+}
+
+function notify(text: string): void {
+  const id = ++toastSeq
+  useEditorStore.setState({ toast: { id, text } })
+  setTimeout(() => {
+    if (useEditorStore.getState().toast?.id === id) {
+      useEditorStore.setState({ toast: null })
+    }
+  }, 2600)
+}
+
+function selectionSnapshot(model: EditorModel): Selection {
+  return {
+    ranges: model.selection.ranges.map((r) => ({ ...r })),
+    active: { ...model.selection.active },
+    anchor: { ...model.selection.anchor },
+  }
+}
+
+function copyCellForFill(cell: Cell | null, dr: number, dc: number): Cell | null {
+  if (!cell) return null
+  if (cell.f !== undefined) {
+    return { f: translateFormula(cell.f, dr, dc), s: cell.s }
+  }
+  return { v: cell.v, s: cell.s }
+}
+
+function normalizeClipboardText(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd()
+}
+
+async function writeSystemClipboard(plain: string, html: string): Promise<void> {
+  try {
+    if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          'text/plain': new Blob([plain], { type: 'text/plain' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
+        }),
+      ])
+      return
+    }
+  } catch {
+    // 退回到 execCommand
+  }
+  try {
+    clipboardFallback = true
+    const handler = (event: ClipboardEvent) => {
+      event.clipboardData?.setData('text/plain', plain)
+      event.clipboardData?.setData('text/html', html)
+      event.preventDefault()
+    }
+    document.addEventListener('copy', handler as EventListener, { once: true })
+    document.execCommand('copy')
+    document.removeEventListener('copy', handler as EventListener)
+  } catch {
+    // ignore
+  } finally {
+    clipboardFallback = false
+  }
+}
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function fileStamp(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
+}
+
+export const useEditorStore = create<EditorState>()((set, get) => {
+  const gotoMatch = (index: number) => {
+    const find = get().find
+    if (!find.matches.length) return
+    const i = ((index % find.matches.length) + find.matches.length) % find.matches.length
+    const match = find.matches[i]
+    const model = getModel()
+    if (match.sheetId !== model.activeSheetId) model.setActiveSheet(match.sheetId)
+    model.selectRange(singleCellRange(match.r, match.c))
+    rendererRef?.ensureVisible(match.r, match.c)
+    set({ find: { ...get().find, index: i } })
+  }
+
+  const recomputeFind = (find: FindState): FindState => {
+    if (!find.query) return { ...find, matches: [], index: 0 }
+    const matches = getModel().findMatches(find.query, {
+      caseSensitive: find.caseSensitive,
+      wholeCell: find.wholeCell,
+    })
+    return { ...find, matches, index: 0 }
+  }
+
+  const commitPending = () => {
+    if (get().edit) get().commitEdit('none')
+  }
+
+  const adopt = (workbook: Workbook, options: { persist?: boolean; message?: string } = {}) => {
+    const model = getModel()
+    autosaveSuspended = options.persist === false
+    if (autosaveSuspended) autosaver?.cancel()
+    model.reset(workbook)
+    if (model.workbookHasFormulas()) model.syncAllFormulas()
+    rendererRef?.setZoom(1)
+    rendererRef?.setScroll(0, 0)
+    set({
+      zoom: 1,
+      edit: null,
+      contextMenu: null,
+      formatPainter: null,
+      filterMenu: null,
+      compare: null,
+    })
+    if (options.persist !== false) autosaver?.schedule()
+    else autosaver?.cancel()
+    if (options.message) notify(options.message)
+  }
+
+  return {
+    rev: 0,
+    ready: false,
+    activeSheetId: '',
+    selection: { ranges: [singleCellRange(0, 0)], active: { r: 0, c: 0 }, anchor: { r: 0, c: 0 } },
+    zoom: 1,
+    theme: initialTheme(),
+    edit: null,
+    saveState: 'idle',
+    loading: null,
+    toast: null,
+    find: {
+      open: false,
+      query: '',
+      replace: '',
+      caseSensitive: false,
+      wholeCell: false,
+      matches: [],
+      index: 0,
+      showAll: false,
+    },
+    contextMenu: null,
+    formatPainter: null,
+    filterMenu: null,
+    compare: null,
+
+    // ------------------------------------------------------------------ 选区
+
+    selectCell: (r, c, opts = {}) => {
+      getModel().setSelection(r, c, opts)
+      rendererRef?.ensureVisible(r, c)
+    },
+
+    selectFullRange: (range, opts = {}) => {
+      getModel().selectRange(range, opts)
+      rendererRef?.ensureVisible(range.r1, range.c1)
+    },
+
+    selectCols: (c1, c2) => {
+      getModel().selectCols(c1, c2)
+    },
+
+    selectRows: (r1, r2) => {
+      getModel().selectRows(r1, r2)
+    },
+
+    selectAll: () => {
+      getModel().selectAll()
+    },
+
+    jumpTo: (label) => {
+      const parts = label.split(':')
+      const p1 = parseCellLabel(parts[0])
+      if (!p1) {
+        notify('请输入有效的单元格地址，例如 B12 或 A1:C8')
+        return
+      }
+      const p2 = parts[1] ? parseCellLabel(parts[1]) : p1
+      if (!p2) {
+        notify('范围地址无效')
+        return
+      }
+      const range = normRange(p1.r, p1.c, p2.r, p2.c)
+      getModel().selectRange(range)
+      rendererRef?.ensureVisible(range.r1, range.c1)
+    },
+
+    moveActive: (dr, dc, extend = false) => {
+      const model = getModel()
+      const active = model.selection.active
+      let pos = model.normalizePos(active.r + dr, active.c + dc)
+      // 跳过被筛选隐藏的行
+      if (dr !== 0 && model.sheet.rowAxis.isHidden(pos.r)) {
+        const step = dr > 0 ? 1 : -1
+        let r = pos.r
+        while (
+          r > 0 &&
+          r < MAX_ROWS - 1 &&
+          model.sheet.rowAxis.isHidden(r)
+        ) {
+          r += step
+        }
+        pos = model.normalizePos(r, pos.c)
+      }
+      model.setSelection(pos.r, pos.c, { extend })
+      rendererRef?.ensureVisible(pos.r, pos.c)
+    },
+
+    setZoom: (zoom) => {
+      const next = clamp(Math.round(zoom * 100) / 100, 0.5, 2)
+      rendererRef?.setZoom(next)
+      set({ zoom: next })
+    },
+
+    toggleTheme: () => {
+      const theme: ThemeName = get().theme === 'light' ? 'dark' : 'light'
+      applyThemeToDom(theme)
+      set({ theme })
+      rendererRef?.setTheme(readGridTheme())
+    },
+
+    // ------------------------------------------------------------------ 编辑
+
+    startEdit: (r, c, seed, source = 'cell') => {
+      const model = getModel()
+      const pos = model.normalizePos(r, c)
+      const existing = model.inputOf(model.sheet, pos.r, pos.c)
+      set({
+        edit: {
+          r: pos.r,
+          c: pos.c,
+          value: seed !== undefined ? seed : existing,
+          initial: existing,
+          source,
+        },
+        contextMenu: null,
+      })
+      rendererRef?.ensureVisible(pos.r, pos.c)
+    },
+
+    updateEdit: (value) => {
+      const edit = get().edit
+      if (!edit) return
+      set({ edit: { ...edit, value } })
+    },
+
+    commitEdit: (move = 'down') => {
+      const edit = get().edit
+      if (!edit) return
+      const model = getModel()
+      set({ edit: null })
+      const sheet = model.sheet
+      if (edit.value !== edit.initial) {
+        model.setCellInput(sheet, edit.r, edit.c, edit.value)
+      }
+      if (move !== 'none') {
+        const dr = move === 'down' ? 1 : move === 'up' ? -1 : 0
+        const dc = move === 'right' ? 1 : move === 'left' ? -1 : 0
+        const pos = model.normalizePos(edit.r + dr, edit.c + dc)
+        model.setSelection(pos.r, pos.c)
+        rendererRef?.ensureVisible(pos.r, pos.c)
+      }
+      rendererRef?.canvas.focus()
+    },
+
+    cancelEdit: () => {
+      set({ edit: null })
+      rendererRef?.canvas.focus()
+    },
+
+    // ------------------------------------------------------------------ 剪贴板
+
+    copySelection: (cut = false) => {
+      if (get().edit) get().commitEdit('none')
+      const model = getModel()
+      const sheet = model.sheet
+      const range = model.primaryRange
+      const plain = rangeToTSV(model, sheet, range)
+      const html = rangeToHTML(model, sheet, range)
+      model.clipboard = {
+        sheetId: sheet.id,
+        range,
+        matrix: captureRange(sheet, range),
+        plain,
+      }
+      model.cutRange = cut ? { sheetId: sheet.id, range } : null
+      rendererRef?.requestDraw()
+      void writeSystemClipboard(plain, html)
+      notify(cut ? '已剪切到剪贴板' : '已复制到剪贴板')
+    },
+
+    pasteFromText: (text) => {
+      if (!text) return
+      if (get().edit) get().commitEdit('none')
+      const model = getModel()
+      const sheet = model.sheet
+      const internal =
+        model.clipboard &&
+        normalizeClipboardText(model.clipboard.plain) === normalizeClipboardText(text)
+
+      let source: (Cell | null)[][]
+      if (internal && model.clipboard) {
+        source = model.clipboard.matrix.map((row) => row.map((cell) => (cell ? { ...cell } : null)))
+      } else {
+        const delimiter = text.includes('\t') ? '\t' : ','
+        const rows = parseDelimited(text, delimiter)
+        source = rows.map((row) =>
+          row.map((field) => {
+            if (field === '') return null
+            const parsed = parseInput(field)
+            if (!parsed.cell) return null
+            const cell: Cell = { ...parsed.cell }
+            if (parsed.style) {
+              cell.s = model.workbook.styles.intern(mergeStyle({}, parsed.style))
+            }
+            return cell
+          }),
+        )
+      }
+      if (!source.length) return
+
+      const srcRows = source.length
+      const srcCols = Math.max(1, ...source.map((row) => row.length))
+      const selected = model.primaryRange
+      const active = model.selection.active
+      const targetRows = Math.max(1, selected.r2 - active.r + 1)
+      const targetCols = Math.max(1, selected.c2 - active.c + 1)
+      const repeatY = Math.max(1, Math.ceil(targetRows / srcRows))
+      const repeatX = Math.max(1, Math.ceil(targetCols / srcCols))
+
+      const drafts = new Map<number, CellDraft>()
+      let maxR = active.r
+      let maxC = active.c
+      const put = (r: number, c: number, cell: Cell | null) => {
+        if (r < 0 || c < 0) return
+        drafts.set(r * 16384 + c, { r, c, cell })
+        if (r > maxR) maxR = r
+        if (c > maxC) maxC = c
+      }
+
+      for (let ry = 0; ry < repeatY; ry++) {
+        for (let rx = 0; rx < repeatX; rx++) {
+          for (let sr = 0; sr < srcRows; sr++) {
+            const row = source[sr]
+            for (let sc = 0; sc < row.length; sc++) {
+              const dr = ry * srcRows
+              const dc = rx * srcCols
+              put(
+                active.r + dr + sr,
+                active.c + dc + sc,
+                copyCellForFill(row[sc] ?? null, dr, dc),
+              )
+            }
+          }
+        }
+      }
+
+      const cut = model.cutRange && model.cutRange.sheetId === sheet.id ? model.cutRange : null
+      if (cut) {
+        sheet.forEachInRange(cut.range, (r, c) => {
+          if (!drafts.has(r * 16384 + c)) put(r, c, null)
+        })
+      }
+
+      const cells = [...drafts.values()]
+      if (!cells.length) return
+      model.writeCells(sheet, cells, cut ? '剪切' : '粘贴')
+      model.cutRange = null
+      const range = normRange(active.r, active.c, maxR, maxC)
+      model.selectRange(range)
+      rendererRef?.ensureVisible(range.r1, range.c1)
+      rendererRef?.canvas.focus()
+    },
+
+    clearSelection: (all = false) => {
+      const model = getModel()
+      const sheet = model.sheet
+      for (const range of model.selection.ranges) {
+        if (all) model.clearRange(sheet, range, false)
+        else model.clearRange(sheet, range, true)
+      }
+      if (all) model.clearStyles(sheet, model.primaryRange)
+      rendererRef?.requestDraw()
+    },
+
+    fillDown: () => {
+      const model = getModel()
+      const sheet = model.sheet
+      const range = model.primaryRange
+      if (range.r2 === range.r1) return
+      const drafts: CellDraft[] = []
+      for (let c = range.c1; c <= range.c2; c++) {
+        const src = sheet.get(range.r1, c) ?? null
+        for (let r = range.r1 + 1; r <= range.r2; r++) {
+          drafts.push({ r, c, cell: copyCellForFill(src, r - range.r1, 0) })
+        }
+      }
+      model.writeCells(sheet, drafts, '向下填充')
+    },
+
+    fillRight: () => {
+      const model = getModel()
+      const sheet = model.sheet
+      const range = model.primaryRange
+      if (range.c2 === range.c1) return
+      const drafts: CellDraft[] = []
+      for (let r = range.r1; r <= range.r2; r++) {
+        const src = sheet.get(r, range.c1) ?? null
+        for (let c = range.c1 + 1; c <= range.c2; c++) {
+          drafts.push({ r, c, cell: copyCellForFill(src, 0, c - range.c1) })
+        }
+      }
+      model.writeCells(sheet, drafts, '向右填充')
+    },
+
+    autoFill: (target) => {
+      const model = getModel()
+      const sheet = model.sheet
+      const source = model.primaryRange
+      const drafts = computeFill(source, target, (r, c) => sheet.get(r, c) ?? null)
+      if (!drafts.length) return
+      model.writeCells(sheet, drafts, '自动填充')
+      const union = normRange(
+        Math.min(source.r1, target.r1),
+        Math.min(source.c1, target.c1),
+        Math.max(source.r2, target.r2),
+        Math.max(source.c2, target.c2),
+      )
+      model.selectRange(union)
+    },
+
+    // ------------------------------------------------------------------ 格式
+
+    toggleInline: (prop) => {
+      const model = getModel()
+      const style = model.styleOf(model.sheet, model.selection.active.r, model.selection.active.c)
+      model.applyStyle(model.primaryRange, { [prop]: !style[prop] }, '设置字体样式')
+    },
+
+    setStylePatch: (patch, label = '设置格式') => {
+      const model = getModel()
+      model.applyStyle(model.primaryRange, patch, label)
+    },
+
+    setNumberFormat: (fmt) => {
+      const model = getModel()
+      model.applyStyle(
+        model.primaryRange,
+        { numFmt: fmt === 'general' ? undefined : fmt },
+        '设置数字格式',
+      )
+    },
+
+    applyBorder: (mode) => {
+      const model = getModel()
+      model.applyBorders(model.primaryRange, mode)
+    },
+
+    clearFormatting: () => {
+      const model = getModel()
+      for (const range of model.selection.ranges) {
+        model.clearStyles(model.sheet, range)
+      }
+    },
+
+    toggleFormatPainter: () => {
+      if (get().formatPainter) {
+        set({ formatPainter: null })
+        notify('已关闭格式刷')
+        return
+      }
+      const model = getModel()
+      const active = model.selection.active
+      set({
+        formatPainter: { ...model.styleOf(model.sheet, active.r, active.c) },
+        contextMenu: null,
+      })
+      notify('格式刷已启用：点击目标单元格应用格式')
+    },
+
+    applyFormatPainterAt: (r, c) => {
+      const painter = get().formatPainter
+      if (!painter) return false
+      const model = getModel()
+      const pos = model.normalizePos(r, c)
+      model.applyStyle(singleCellRange(pos.r, pos.c), painter, '格式刷')
+      set({ formatPainter: null })
+      notify('已应用格式')
+      return true
+    },
+
+    applyFormatPainterRange: (range) => {
+      const painter = get().formatPainter
+      if (!painter) return
+      const model = getModel()
+      model.applyStyle(range, painter, '格式刷')
+      set({ formatPainter: null })
+      const cells = (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1)
+      notify(`已应用格式到 ${cells} 个单元格`)
+    },
+
+    setTextColor: (color) => {
+      const model = getModel()
+      model.applyStyle(model.primaryRange, { color }, '设置文字颜色')
+    },
+
+    setFillColor: (color) => {
+      const model = getModel()
+      model.applyStyle(model.primaryRange, { bg: color }, '设置填充颜色')
+    },
+
+    mergeCells: () => {
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      if (range.r1 === range.r2 && range.c1 === range.c2) {
+        notify('请先选择多个单元格')
+        return
+      }
+      model.mergeRange(range)
+    },
+
+    unmergeCells: () => {
+      commitPending()
+      const model = getModel()
+      model.unmergeRange(model.primaryRange)
+    },
+
+    setColWidth: (col, width) => {
+      getModel().setColWidth(col, width)
+    },
+
+    setRowHeight: (row, height) => {
+      getModel().setRowHeight(row, height)
+    },
+
+    autoFitColumn: (col) => {
+      const model = getModel()
+      const renderer = rendererRef
+      if (!renderer) return
+      const sheet = model.sheet
+      const used = sheet.usedBounds()
+      const max = Math.min(used.maxRow, 20_000)
+      let width = 44
+      for (let r = 0; r <= max; r++) {
+        const cell = sheet.get(r, col)
+        if (!cell) continue
+        const style = model.workbook.styles.get(cell.s)
+        const text = model.displayText(sheet, r, col)
+        if (!text) continue
+        const w = renderer.measureDisplayWidth(text, style.fontSize ?? 13, style.bold)
+        if (w + 18 > width) width = w + 18
+      }
+      model.setColWidth(col, Math.max(36, Math.min(480, Math.round(width))), true)
+    },
+
+    autoFitRow: (row) => {
+      const model = getModel()
+      const renderer = rendererRef
+      if (!renderer) return
+      const sheet = model.sheet
+      const used = sheet.usedBounds()
+      const max = Math.min(used.maxCol, 500)
+      let lines = 1
+      for (let c = 0; c <= max; c++) {
+        const cell = sheet.get(row, c)
+        if (!cell) continue
+        const style = model.workbook.styles.get(cell.s)
+        if (!style.wrap) continue
+        const text = model.displayText(sheet, row, c)
+        if (!text) continue
+        const colWidth = Math.max(24, sheet.colAxis.size(c) - 14)
+        const textWidth = renderer.measureDisplayWidth(text, style.fontSize ?? 13, style.bold)
+        lines = Math.max(lines, Math.ceil(textWidth / colWidth))
+      }
+      model.setRowHeight(row, Math.min(400, 10 + lines * 17), true)
+    },
+
+    freezeAtActive: () => {
+      const model = getModel()
+      const active = model.selection.active
+      if (active.r === 0 && active.c === 0) {
+        notify('请把活动单元格移到要冻结的位置下方/右侧')
+        return
+      }
+      model.setFreeze(active.r, active.c)
+    },
+
+    freezeFirstRow: () => {
+      getModel().setFreeze(1, getModel().sheet.freezeCols)
+    },
+
+    unfreeze: () => {
+      getModel().setFreeze(0, 0)
+    },
+
+    // ------------------------------------------------------------------ 结构
+
+    insertRows: (where) => {
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      const count = Math.min(1000, range.r2 - range.r1 + 1)
+      model.insertRows(where === 'above' ? range.r1 : range.r2 + 1, count)
+    },
+
+    insertCols: (where) => {
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      const count = Math.min(1000, range.c2 - range.c1 + 1)
+      model.insertCols(where === 'left' ? range.c1 : range.c2 + 1, count)
+    },
+
+    deleteRows: () => {
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      const count = Math.min(1000, range.r2 - range.r1 + 1)
+      model.deleteRows(range.r1, count)
+      model.setSelection(range.r1, model.selection.active.c)
+    },
+
+    deleteCols: () => {
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      const count = Math.min(1000, range.c2 - range.c1 + 1)
+      model.deleteCols(range.c1, count)
+      model.setSelection(model.selection.active.r, range.c1)
+    },
+
+    sortSelection: (asc) => {
+      commitPending()
+      const model = getModel()
+      if (!model.sortRange(model.primaryRange, model.selection.active.c, asc)) {
+        notify('选中行数过多，最多支持 100,000 行排序')
+      }
+    },
+
+    undo: () => {
+      getModel().undo()
+      rendererRef?.requestDraw()
+    },
+
+    redo: () => {
+      getModel().redo()
+      rendererRef?.requestDraw()
+    },
+
+    // ------------------------------------------------------------------ 筛选
+
+    toggleFilter: () => {
+      commitPending()
+      const model = getModel()
+      const sheet = model.sheet
+      if (sheet.filterRange) {
+        model.clearFilter()
+        rendererRef?.clampScroll()
+        set({ filterMenu: null })
+        notify('已取消筛选')
+        return
+      }
+      const used = sheet.usedBounds()
+      if (used.rows < 2) {
+        notify('没有可筛选的数据')
+        return
+      }
+      const sel = model.primaryRange
+      const normalSelection =
+        sel.r2 > sel.r1 &&
+        sel.r2 < MAX_ROWS - 1 &&
+        sel.c2 < MAX_COLS - 1
+      let range: Range = normalSelection
+        ? { ...sel }
+        : { r1: 0, c1: 0, r2: used.maxRow, c2: used.maxCol }
+      // 跳过跨列表题行（例如合并后的标题）
+      while (range.r1 < range.r2) {
+        const merge = sheet.getMergeAt(range.r1, range.c1)
+        if (merge && merge.c2 > range.c1) {
+          range = { ...range, r1: merge.r2 + 1 }
+        } else {
+          break
+        }
+      }
+      if (range.r2 - range.r1 < 1 || range.c2 < range.c1) {
+        notify('没有可筛选的数据区域')
+        return
+      }
+      model.setFilter(range)
+      notify('已开启筛选：点击表头右侧的漏斗按钮设置条件')
+    },
+
+    openFilterMenu: (col, x, y) => {
+      const model = getModel()
+      const sheet = model.sheet
+      const filter = sheet.filterRange
+      if (!filter || col < filter.c1 || col > filter.c2) return
+      const counts = new Map<string, number>()
+      let truncated = false
+      for (let r = filter.r1 + 1; r <= filter.r2; r++) {
+        const text = model.displayText(sheet, r, col)
+        const existing = counts.get(text)
+        if (existing !== undefined) counts.set(text, existing + 1)
+        else if (counts.size < 5000) counts.set(text, 1)
+        else truncated = true
+      }
+      const values = [...counts.entries()]
+        .map(([value, count]) => ({ value, count }))
+        .sort((a, b) =>
+          a.value.localeCompare(b.value, 'zh-CN', { numeric: true, sensitivity: 'base' }),
+        )
+      const condition = sheet.filterConditions.get(col)
+      const selected = condition
+        ? values.filter((item) => condition.has(item.value)).map((item) => item.value)
+        : values.map((item) => item.value)
+      set({
+        filterMenu: {
+          col,
+          x,
+          y,
+          values,
+          selected,
+          search: '',
+          truncated,
+        },
+        contextMenu: null,
+      })
+    },
+
+    updateFilterMenu: (patch) => {
+      const menu = get().filterMenu
+      if (!menu) return
+      set({ filterMenu: { ...menu, ...patch } })
+    },
+
+    setFilterAll: () => {
+      const menu = get().filterMenu
+      if (!menu) return
+      const all = menu.selected.length >= menu.values.length
+      set({
+        filterMenu: {
+          ...menu,
+          selected: all ? [] : menu.values.map((item) => item.value),
+        },
+      })
+    },
+
+    applyFilterMenu: () => {
+      const menu = get().filterMenu
+      if (!menu) return
+      const model = getModel()
+      const sheet = model.sheet
+      const allSelected =
+        menu.values.length > 0 && menu.selected.length >= menu.values.length
+      if (allSelected) {
+        model.setFilterCondition(menu.col, null)
+      } else {
+        model.setFilterCondition(menu.col, new Set(menu.selected))
+      }
+      set({ filterMenu: null })
+      rendererRef?.clampScroll()
+      const filter = sheet.filterRange
+      if (!filter) return
+      const active = model.selection.active
+      if (sheet.rowAxis.isHidden(active.r)) {
+        let target = -1
+        for (let r = filter.r1 + 1; r <= filter.r2; r++) {
+          if (!sheet.rowAxis.isHidden(r)) {
+            target = r
+            break
+          }
+        }
+        if (target < 0) target = filter.r1
+        model.setSelection(target, Math.min(active.c, filter.c2))
+        rendererRef?.ensureVisible(target, active.c)
+      }
+    },
+
+    clearColumnFilter: () => {
+      const menu = get().filterMenu
+      if (!menu) return
+      getModel().setFilterCondition(menu.col, null)
+      set({ filterMenu: null })
+      rendererRef?.clampScroll()
+      notify(`${colLabel(menu.col)} 列筛选已清除`)
+    },
+
+    closeFilterMenu: () => {
+      if (get().filterMenu) set({ filterMenu: null })
+    },
+
+    // ------------------------------------------------------------------ 区域对比
+
+    compareSelections: () => {
+      const model = getModel()
+      const ranges = model.selection.ranges
+      if (ranges.length < 2) {
+        notify('请按住 Ctrl 拖选两块大小完全相同的区域，再点击区域对比')
+        return
+      }
+      const a = ranges[0]
+      const b = ranges[1]
+      const rows = a.r2 - a.r1 + 1
+      const cols = a.c2 - a.c1 + 1
+      const bRows = b.r2 - b.r1 + 1
+      const bCols = b.c2 - b.c1 + 1
+      if (rows !== bRows || cols !== bCols) {
+        notify(`两块区域大小不一致：${rows}×${cols} 与 ${bRows}×${bCols}`)
+        return
+      }
+      const sheet = model.sheet
+      const diffs: CompareDiff[] = []
+      let diffCount = 0
+      for (let dr = 0; dr < rows; dr++) {
+        for (let dc = 0; dc < cols; dc++) {
+          const ar = a.r1 + dr
+          const ac = a.c1 + dc
+          const br = b.r1 + dr
+          const bc = b.c1 + dc
+          const ca = model.computedCell(sheet, ar, ac)
+          const cb = model.computedCell(sheet, br, bc)
+          const key = (value: { value: unknown; error: string | null }) =>
+            value.error
+              ? 'E:' + value.error
+              : value.value === null || value.value === undefined
+                ? 'N:'
+                : typeof value.value + ':' + String(value.value)
+          if (key(ca) === key(cb)) continue
+          diffCount++
+          if (diffs.length < 1000) {
+            diffs.push({
+              r: dr,
+              c: dc,
+              aRef: cellLabel(ar, ac),
+              bRef: cellLabel(br, bc),
+              aValue: model.displayText(sheet, ar, ac),
+              bValue: model.displayText(sheet, br, bc),
+            })
+          }
+        }
+      }
+      set({
+        compare: { open: true, a, b, diffs, diffCount, equal: diffCount === 0 },
+        filterMenu: null,
+        contextMenu: null,
+        find: { ...get().find, open: false },
+      })
+    },
+
+    closeCompare: () => {
+      if (get().compare) set({ compare: null })
+    },
+
+    // ------------------------------------------------------------------ 工作表
+
+    addSheet: () => {
+      getModel().addSheet()
+      rendererRef?.setScroll(0, 0)
+    },
+
+    removeSheet: (id) => {
+      if (!getModel().removeSheet(id)) {
+        notify('至少需要保留一个工作表')
+      } else {
+        rendererRef?.setScroll(0, 0)
+      }
+    },
+
+    renameSheet: (id, name) => {
+      getModel().renameSheet(id, name)
+    },
+
+    reorderSheet: (from, to) => {
+      getModel().moveSheet(from, to)
+    },
+
+    setSheetColor: (id, color) => {
+      getModel().setSheetColor(id, color)
+    },
+
+    selectSheet: (id) => {
+      if (get().edit) get().commitEdit('none')
+      if (get().formatPainter) set({ formatPainter: null })
+      set({ filterMenu: null, compare: null })
+      getModel().setActiveSheet(id)
+      rendererRef?.setScroll(0, 0)
+    },
+
+    // ------------------------------------------------------------------ 文件
+
+    newBlank: () => {
+      commitPending()
+      set({ loading: '正在新建工作簿…' })
+      setTimeout(() => {
+        try {
+          adopt(new Workbook(true), { message: '已新建空白工作簿' })
+        } finally {
+          set({ loading: null })
+        }
+      }, 30)
+    },
+
+    loadSample: () => {
+      commitPending()
+      set({ loading: '正在载入示例…' })
+      setTimeout(() => {
+        try {
+          adopt(createSampleWorkbook(), { message: '已载入示例工作簿' })
+        } finally {
+          set({ loading: null })
+        }
+      }, 30)
+    },
+
+    generateBenchmark: () => {
+      set({ loading: '正在生成 200,000 行 × 6 列测试数据…' })
+      setTimeout(() => {
+        try {
+          const wb = createBenchmarkWorkbook(200_000)
+          adopt(wb, { persist: false, message: '压测数据已生成（不参与自动保存），试试滚动' })
+        } finally {
+          set({ loading: null })
+        }
+      }, 40)
+    },
+
+    openXlsxBuffer: (buffer, fileName) => {
+      commitPending()
+      set({ loading: `正在解析 ${fileName}…` })
+      setTimeout(async () => {
+        try {
+          const { importXlsx } = await import('../io/xlsx')
+          const wb = importXlsx(buffer)
+          adopt(wb, { message: `已打开 ${fileName}` })
+        } catch (err) {
+          console.error(err)
+          notify('文件解析失败，仅支持 .xlsx 格式')
+        } finally {
+          set({ loading: null })
+        }
+      }, 30)
+    },
+
+    importCsvText: (text, fileName) => {
+      commitPending()
+      set({ loading: `正在导入 ${fileName}…` })
+      setTimeout(() => {
+        try {
+          const wb = importCSV(text)
+          adopt(wb, { message: `已导入 ${fileName}` })
+        } catch (err) {
+          console.error(err)
+          notify('CSV 导入失败')
+        } finally {
+          set({ loading: null })
+        }
+      }, 30)
+    },
+
+    exportXlsxFile: () => {
+      commitPending()
+      set({ loading: '正在生成 xlsx…' })
+      setTimeout(async () => {
+        try {
+          const { exportXlsx } = await import('../io/xlsx')
+          const bytes = exportXlsx(getModel())
+          downloadFile(
+            new Blob([bytes as unknown as BlobPart], {
+              type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            }),
+            `GridSheet-${fileStamp()}.xlsx`,
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          )
+          notify('xlsx 已导出（包含公式与格式）')
+        } catch (err) {
+          console.error(err)
+          notify('导出失败')
+        } finally {
+          set({ loading: null })
+        }
+      }, 30)
+    },
+
+    exportCsvFile: () => {
+      commitPending()
+      try {
+        const text = buildCSV(getModel())
+        downloadFile(new Blob(['\ufeff' + text], { type: 'text/csv;charset=utf-8' }), `GridSheet-${fileStamp()}.csv`, 'text/csv;charset=utf-8')
+        notify('CSV 已导出')
+      } catch (err) {
+        console.error(err)
+        notify('导出失败')
+      }
+    },
+
+    saveNow: () => {
+      commitPending()
+      if (!autosaver) return
+      void autosaver.flush().then(() => notify('已保存到本地浏览器'))
+    },
+
+    // ------------------------------------------------------------------ 查找
+
+    openFind: () => {
+      commitPending()
+      set({
+        find: { ...get().find, open: true },
+        contextMenu: null,
+        formatPainter: null,
+        compare: null,
+        filterMenu: null,
+      })
+    },
+
+    closeFind: () => {
+      set({ find: { ...get().find, open: false, showAll: false } })
+    },
+
+    updateFind: (patch) => {
+      const find = recomputeFind({ ...get().find, ...patch })
+      set({ find })
+      if (find.matches.length) gotoMatch(0)
+    },
+
+    findNext: (dir = 1) => {
+      const find = get().find
+      if (!find.matches.length) {
+        if (find.query) {
+          const next = recomputeFind(find)
+          set({ find: next })
+          if (next.matches.length) gotoMatch(0)
+        }
+        return
+      }
+      gotoMatch(find.index + dir)
+    },
+
+    toggleFindAll: () => {
+      const find = get().find
+      const showAll = !find.showAll
+      if (showAll && find.query) {
+        const updated = recomputeFind(find)
+        set({ find: { ...updated, showAll } })
+        if (updated.matches.length) gotoMatch(0)
+      } else {
+        set({ find: { ...find, showAll } })
+      }
+    },
+
+    gotoFindMatch: (index) => {
+      gotoMatch(index)
+    },
+
+    replaceCurrent: () => {
+      const find = get().find
+      if (!find.query || !find.matches.length) return
+      const match = find.matches[find.index]
+      if (!match) return
+      const model = getModel()
+      const sheet = model.getSheet(match.sheetId)
+      if (!sheet) return
+      const raw = model.inputOf(sheet, match.r, match.c)
+      if (!raw) return
+      const pattern = new RegExp(escapeRegex(find.query), find.caseSensitive ? '' : 'gi')
+      const next = raw.replace(pattern, find.replace)
+      if (next !== raw) model.setCellInput(sheet, match.r, match.c, next)
+      const updated = recomputeFind({ ...find })
+      set({ find: updated })
+      if (updated.matches.length) {
+        gotoMatch(Math.min(find.index, updated.matches.length - 1))
+      }
+    },
+
+    replaceAll: () => {
+      const find = get().find
+      if (!find.query || !find.matches.length) return
+      const model = getModel()
+      const pattern = new RegExp(escapeRegex(find.query), find.caseSensitive ? '' : 'gi')
+      const perSheet = new Map<string, CellDraft[]>()
+      let count = 0
+      for (const match of find.matches) {
+        const sheet = model.getSheet(match.sheetId)
+        if (!sheet) continue
+        const raw = model.inputOf(sheet, match.r, match.c)
+        if (!raw) continue
+        const next = raw.replace(pattern, find.replace)
+        if (next === raw) continue
+        const parsed = parseInput(next)
+        if (!parsed.cell) continue
+        const cell: Cell = { ...parsed.cell }
+        const existing = sheet.get(match.r, match.c)
+        if (parsed.style) {
+          cell.s = model.workbook.styles.intern(
+            mergeStyle(model.workbook.styles.get(existing?.s), parsed.style),
+          )
+        }
+        let list = perSheet.get(match.sheetId)
+        if (!list) {
+          list = []
+          perSheet.set(match.sheetId, list)
+        }
+        list.push({ r: match.r, c: match.c, cell })
+        count++
+      }
+      for (const [sheetId, drafts] of perSheet) {
+        const sheet = model.getSheet(sheetId)
+        if (sheet) model.writeCells(sheet, drafts, '全部替换')
+      }
+      notify(`已替换 ${count} 处`)
+      const updated = recomputeFind({ ...find })
+      set({ find: updated })
+      if (updated.matches.length) gotoMatch(0)
+    },
+
+    // ------------------------------------------------------------------ 其他
+
+    openContextMenu: (x, y) => {
+      set({ contextMenu: { x, y } })
+    },
+
+    closeContextMenu: () => {
+      if (get().contextMenu) set({ contextMenu: null })
+    },
+
+    notify,
+  }
+})
+
+/** 启动：载入存档或示例数据，并挂上自动保存 */
+export function bootstrapEditor(loaded?: LoadedDocument | null): EditorModel {
+  const workbook = loaded?.workbook ?? createSampleWorkbook()
+  const model = new EditorModel(workbook)
+  modelRef = model
+  if (loaded) {
+    const index = clamp(loaded.activeSheetIndex, 0, workbook.sheets.length - 1)
+    const sheet = workbook.sheets[index]
+    if (sheet) model.activeSheetId = sheet.id
+  }
+  applyThemeToDom(useEditorStore.getState().theme)
+  autosaver = new AutoSaver(model, (saveState) => useEditorStore.setState({ saveState }))
+  model.onChange = () => {
+    useEditorStore.setState((state) => ({
+      rev: state.rev + 1,
+      activeSheetId: model.activeSheetId,
+      selection: selectionSnapshot(model),
+    }))
+  }
+  model.onDocumentChange = () => {
+    if (!autosaveSuspended) autosaver?.schedule()
+  }
+  // 示例 / 存档中的公式在首帧前完成一次计算
+  model.syncAllFormulas()
+  window.addEventListener('beforeunload', () => {
+    if (!autosaveSuspended) void autosaver?.flush()
+  })
+
+  useEditorStore.setState({
+    ready: true,
+    activeSheetId: model.activeSheetId,
+    selection: selectionSnapshot(model),
+  })
+  // 便于控制台调试 / 自动化测试
+  ;(window as unknown as Record<string, unknown>).__gridsheet = {
+    model,
+    store: useEditorStore,
+    getRenderer,
+  }
+  return model
+}

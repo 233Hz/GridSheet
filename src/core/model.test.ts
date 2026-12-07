@@ -1,0 +1,149 @@
+import { describe, expect, it } from 'vitest'
+import { Workbook } from './workbook'
+import { EditorModel } from './model'
+import { MAX_ROWS, singleCellRange } from './types'
+
+function setup() {
+  const workbook = new Workbook(false)
+  const sheet = workbook.addSheet('Sheet1')
+  const model = new EditorModel(workbook)
+  return { workbook, sheet, model }
+}
+
+describe('EditorModel 单元格与公式', () => {
+  it('写入字面值、公式并计算', () => {
+    const { model, sheet } = setup()
+    model.setCellInput(sheet, 0, 0, '1')
+    model.setCellInput(sheet, 1, 0, '2')
+    model.setCellInput(sheet, 0, 1, '=A1+A2')
+    expect(sheet.get(0, 1)?.f).toBe('A1+A2')
+    expect(model.displayText(sheet, 0, 1)).toBe('3')
+    expect(sheet.formulaCount).toBe(1)
+  })
+
+  it('支持撤销 / 重做', () => {
+    const { model, sheet } = setup()
+    model.setCellInput(sheet, 0, 0, 'hello')
+    expect(sheet.get(0, 0)?.v).toBe('hello')
+    model.undo()
+    expect(sheet.get(0, 0)).toBeUndefined()
+    model.redo()
+    expect(sheet.get(0, 0)?.v).toBe('hello')
+  })
+
+  it('删除内容但保留格式', () => {
+    const { model, sheet } = setup()
+    model.setCellInput(sheet, 0, 0, '42')
+    model.applyStyle(singleCellRange(0, 0), { bold: true }, 'bold')
+    expect(sheet.get(0, 0)?.s).toBeGreaterThan(0)
+    model.clearRange(sheet, singleCellRange(0, 0), true)
+    expect(sheet.get(0, 0)?.v).toBeUndefined()
+    expect(sheet.get(0, 0)?.s).toBeGreaterThan(0)
+  })
+
+  it('日期输入自动套用数字格式', () => {
+    const { model, sheet, workbook } = setup()
+    model.setCellInput(sheet, 0, 0, '2026-02-14')
+    const style = workbook.styles.get(sheet.get(0, 0)?.s)
+    expect(style.numFmt).toBe('date')
+    expect(model.displayText(sheet, 0, 0)).toBe('2026/2/14')
+  })
+})
+
+describe('结构操作', () => {
+  it('插入与删除行', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: 'a' })
+    sheet.setRaw(1, 0, { v: 'b' })
+    model.insertRows(1, 1)
+    expect(sheet.get(2, 0)?.v).toBe('b')
+    model.deleteRows(0, 1)
+    expect(sheet.get(1, 0)?.v).toBe('b')
+    model.undo()
+    expect(sheet.get(2, 0)?.v).toBe('b')
+  })
+
+  it('插入列时同步合并区', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: 'title' })
+    sheet.addMerge({ r1: 0, c1: 0, r2: 0, c2: 1 })
+    model.insertCols(1, 1)
+    expect(sheet.merges[0]).toEqual({ r1: 0, c1: 0, r2: 0, c2: 2 })
+    model.undo()
+    expect(sheet.merges[0]).toEqual({ r1: 0, c1: 0, r2: 0, c2: 1 })
+  })
+
+  it('合并单元格会清空非锚点内容', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: 'a' })
+    sheet.setRaw(0, 1, { v: 'b' })
+    model.mergeRange({ r1: 0, c1: 0, r2: 1, c2: 1 })
+    expect(sheet.getMergeAt(1, 1)).toEqual({ r1: 0, c1: 0, r2: 1, c2: 1 })
+    expect(sheet.get(0, 1)).toBeUndefined()
+    expect(sheet.get(0, 0)?.v).toBe('a')
+    model.undo()
+    expect(sheet.merges.length).toBe(0)
+    expect(sheet.get(0, 1)?.v).toBe('b')
+  })
+
+  it('整列排序会裁剪到有内容的行并跳过表头', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: '数量' })
+    sheet.setRaw(1, 0, { v: 3 })
+    sheet.setRaw(2, 0, { v: 1 })
+    sheet.setRaw(3, 0, { v: 2 })
+    const ok = model.sortRange({ r1: 0, c1: 0, r2: MAX_ROWS - 1, c2: 0 }, 0, true)
+    expect(ok).toBe(true)
+    expect([0, 1, 2, 3].map((r) => sheet.get(r, 0)?.v)).toEqual(['数量', 1, 2, 3])
+  })
+
+  it('筛选按显示值隐藏行并可清除', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: '产品' })
+    sheet.setRaw(1, 0, { v: 'A' })
+    sheet.setRaw(2, 0, { v: 'B' })
+    sheet.setRaw(3, 0, { v: 'A' })
+    model.setFilter({ r1: 0, c1: 0, r2: 3, c2: 0 })
+    model.setFilterCondition(0, new Set(['A']))
+    expect(sheet.rowAxis.isHidden(2)).toBe(true)
+    expect(sheet.rowAxis.isHidden(1)).toBe(false)
+    expect(sheet.rowAxis.isHidden(3)).toBe(false)
+    expect(sheet.rowAxis.hiddenCount).toBe(1)
+    model.clearFilter()
+    expect(sheet.rowAxis.hiddenCount).toBe(0)
+    expect(sheet.filterRange).toBeNull()
+  })
+
+  it('排序选区', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: 3 })
+    sheet.setRaw(1, 0, { v: 1 })
+    sheet.setRaw(2, 0, { v: 2 })
+    model.sortRange({ r1: 0, c1: 0, r2: 2, c2: 0 }, 0, true)
+    expect([0, 1, 2].map((r) => sheet.get(r, 0)?.v)).toEqual([1, 2, 3])
+    model.undo()
+    expect([0, 1, 2].map((r) => sheet.get(r, 0)?.v)).toEqual([3, 1, 2])
+  })
+})
+
+describe('选区与统计', () => {
+  it('计算求和与平均', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: 10 })
+    sheet.setRaw(1, 0, { v: 20 })
+    sheet.setRaw(2, 0, { v: 30 })
+    model.selectRange({ r1: 0, c1: 0, r2: 2, c2: 0 })
+    const stats = model.selectionStats()
+    expect(stats.numeric).toBe(3)
+    expect(stats.sum).toBe(60)
+    expect(stats.average).toBe(20)
+    expect(stats.max).toBe(30)
+  })
+
+  it('合并区点击归一化到锚点', () => {
+    const { model, sheet } = setup()
+    sheet.addMerge({ r1: 1, c1: 1, r2: 3, c2: 2 })
+    model.setSelection(2, 2)
+    expect(model.selection.active).toEqual({ r: 1, c: 1 })
+  })
+})

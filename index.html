@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#4f46e5" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Ctext x='16' y='23' font-size='18' font-family='sans-serif' fill='white' text-anchor='middle'%3E%E6%A0%BC%3C/text%3E%3C/svg%3E"
+    />
+    <meta
+      name="description"
+      content="格子 GridSheet —— 纯前端、高性能的在线 Excel 编辑器，支持公式、格式、xlsx 导入导出与本地自动保存。"
+    />
+    <title>格子 · GridSheet</title>
+    <style>
+      #boot {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        background: #eef1f6;
+        z-index: 999;
+        font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
+      }
+      .boot-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+      }
+      .boot-mark {
+        width: 46px;
+        height: 46px;
+        border-radius: 13px;
+        background: linear-gradient(135deg, #6366f1, #4338ca);
+        color: #fff;
+        font-weight: 700;
+        font-size: 20px;
+        display: grid;
+        place-items: center;
+        box-shadow: 0 10px 26px rgba(79, 70, 229, 0.35);
+      }
+      .boot-text {
+        font-size: 12.5px;
+        color: #64748b;
+        letter-spacing: 0.04em;
+      }
+      .boot-bar {
+        width: 120px;
+        height: 3px;
+        border-radius: 99px;
+        background: #dfe3ec;
+        overflow: hidden;
+      }
+      .boot-bar::after {
+        content: '';
+        display: block;
+        width: 45%;
+        height: 100%;
+        border-radius: inherit;
+        background: #4f46e5;
+        animation: boot-slide 1.1s ease-in-out infinite;
+      }
+      @keyframes boot-slide {
+        0% {
+          transform: translateX(-110%);
+        }
+        100% {
+          transform: translateX(260%);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="boot">
+      <div class="boot-card">
+        <div class="boot-mark">格</div>
+        <div class="boot-text">正在准备工作簿…</div>
+        <div class="boot-bar"></div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

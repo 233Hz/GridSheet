@@ -1,0 +1,43 @@
+{
+  "name": "gridsheet",
+  "displayName": "GridSheet",
+  "private": true,
+  "version": "0.1.0",
+  "description": "纯前端高性能 Excel 类表格编辑器：Canvas 渲染、公式、筛选、区域对比、xlsx 导入导出与本地自动保存",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/233Hz/GridSheet.git"
+  },
+  "homepage": "https://github.com/233Hz/GridSheet",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "hyperformula": "^3.0.0",
+    "idb-keyval": "^6.2.1",
+    "lucide-react": "^1.88.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "xlsx": "^0.18.5",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "playwright-core": "^1.65.2",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4"
+  }
+}
