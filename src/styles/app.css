@@ -29,6 +29,7 @@
   --border: #e5e5e5;
   --selection-fill: rgba(17, 17, 17, 0.06);
   --selection-border: #111111;
+  --find-cell-bg: rgba(17, 17, 17, 0.16);
   --active-border: #111111;
   --handle: #111111;
   --handle-border: #ffffff;
@@ -70,6 +71,7 @@
   --border: #333333;
   --selection-fill: rgba(250, 250, 250, 0.1);
   --selection-border: #fafafa;
+  --find-cell-bg: rgba(250, 250, 250, 0.2);
   --active-border: #ffffff;
   --handle: #fafafa;
   --handle-border: #111111;

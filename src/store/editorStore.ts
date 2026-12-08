@@ -31,7 +31,9 @@ import { AutoSaver } from '../persistence/autosave'
 import type { LoadedDocument, SaveState } from '../persistence/autosave'
 import { exportCSV as buildCSV, importCSV } from '../io/csv'
 import { downloadFile } from '../io/download'
-import type { ParsedXlsx } from '../io/xlsx'
+import type { XlsxSheetInfo } from '../io/xlsx'
+import type { SerializedDoc } from '../core/serialize'
+import { serializeWorkbook, workbookFromDoc } from '../core/serialize'
 import { appendSheets } from '../core/merge'
 
 export type ThemeName = 'light' | 'dark'
@@ -53,6 +55,8 @@ export interface FindState {
   matches: Array<{ sheetId: string; r: number; c: number }>
   index: number
   showAll: boolean
+  /** 大表查找正在后台分片进行 */
+  searching: boolean
 }
 
 export interface FilterMenuValue {
@@ -81,11 +85,18 @@ export interface CompareDiff {
 
 export interface CompareState {
   open: boolean
+  aSheetId: string
+  bSheetId: string
   a: Range
   b: Range
   diffs: CompareDiff[]
   diffCount: number
   equal: boolean
+}
+
+export interface CompareDraft {
+  sheetId: string
+  range: Range
 }
 
 export interface ImportItem {
@@ -108,8 +119,14 @@ interface CsvImportEntry extends ImportItem {
   sheetId: string
 }
 
+/** 由 Web Worker 解析完成后回传的 xlsx 数据（JSON 字符串避免大量对象克隆） */
+interface XlsxImportData {
+  json: string
+  sheets: XlsxSheetInfo[]
+}
+
 type PendingImport =
-  | { kind: 'xlsx'; parsed: ParsedXlsx }
+  | { kind: 'xlsx'; data: XlsxImportData }
   | { kind: 'csv'; entries: CsvImportEntry[] }
 
 export interface EditorState {
@@ -128,6 +145,7 @@ export interface EditorState {
   formatPainter: CellStyle | null
   filterMenu: FilterMenuState | null
   compare: CompareState | null
+  compareDraft: CompareDraft | null
   importDialog: ImportDialogState | null
   linkDraft: LinkSide | null
   linkHistory: Array<{ sheetId: string; selection: Selection }>
@@ -201,6 +219,8 @@ export interface EditorState {
 
   // 区域对比
   compareSelections: () => void
+  confirmCompare: () => void
+  cancelCompare: () => void
   closeCompare: () => void
 
   // 关联字段
@@ -258,6 +278,8 @@ let clipboardFallback = false
 let autosaveSuspended = false
 /** 已解析但尚未确认导入的文件（选择工作表期间暂存） */
 let pendingImport: PendingImport | null = null
+/** 用于忽略过期的 xlsx 异步解析结果 */
+let xlsxImportToken = 0
 /** 当前编辑框内的选区，供点击单元格插入引用时使用 */
 let editSelection: { start: number; end: number } | null = null
 const editCaretListeners = new Set<(caret: number) => void>()
@@ -390,6 +412,56 @@ function fileStamp(): string {
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
 }
 
+/** xlsx 解析放到 Worker，避免 SheetJS 解析大文件时阻塞主线程 */
+function parseXlsxInWorker(buffer: ArrayBuffer): Promise<XlsxImportData> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('../io/xlsxParse.worker.ts', import.meta.url), {
+      type: 'module',
+    })
+    const timer = setTimeout(() => {
+      worker.terminate()
+      reject(new Error('xlsx 解析超时'))
+    }, 180_000)
+    const cleanup = () => {
+      clearTimeout(timer)
+      worker.terminate()
+    }
+    worker.onmessage = (event) => {
+      const data = event.data as Partial<XlsxImportData> & { error?: string }
+      cleanup()
+      if (data.error || !data.json || !data.sheets) {
+        reject(new Error(data.error ?? 'xlsx 解析失败'))
+        return
+      }
+      resolve({ json: data.json, sheets: data.sheets })
+    }
+    worker.onerror = (event) => {
+      cleanup()
+      reject(new Error(event.message || 'xlsx Worker 异常'))
+    }
+    // 不使用 transfer，Worker 失败时主线程还能用同一份 buffer 回退解析
+    worker.postMessage(buffer)
+  })
+}
+
+async function parseXlsxBuffer(buffer: ArrayBuffer): Promise<XlsxImportData> {
+  if (typeof Worker !== 'undefined') {
+    try {
+      return await parseXlsxInWorker(buffer)
+    } catch (err) {
+      console.warn('[xlsx] Worker 解析失败，回退到主线程', err)
+    }
+  }
+  const { parseXlsx } = await import('../io/xlsx')
+  const parsed = parseXlsx(buffer)
+  return {
+    json: JSON.stringify(
+      serializeWorkbook(parsed.workbook, parsed.workbook.sheets[0]?.id ?? ''),
+    ),
+    sheets: parsed.sheets,
+  }
+}
+
 export const useEditorStore = create<EditorState>()((set, get) => {
   const gotoMatch = (index: number) => {
     const find = get().find
@@ -403,22 +475,189 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     set({ find: { ...get().find, index: i } })
   }
 
-  const recomputeFind = (find: FindState): FindState => {
-    if (!find.query) return { ...find, matches: [], index: 0 }
-    const matches = getModel().findMatches(find.query, {
-      caseSensitive: find.caseSensitive,
-      wholeCell: find.wholeCell,
+  // ------------------------------------------------------------------ 异步查找
+  // 大表逐格扫描期间会频繁让出主线程，避免输入框卡死。
+
+  let findScanToken = 0
+  let findDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+  const cancelFindScan = () => {
+    findScanToken += 1
+    if (findDebounceTimer) {
+      clearTimeout(findDebounceTimer)
+      findDebounceTimer = null
+    }
+  }
+
+  const startFindScan = (
+    find: FindState,
+    delay = 160,
+    preferredIndex: number | null = null,
+  ) => {
+    cancelFindScan()
+    const token = findScanToken
+    const current = get().find
+    if (!find.query) {
+      set({
+        find: {
+          ...current,
+          query: find.query,
+          replace: find.replace,
+          caseSensitive: find.caseSensitive,
+          wholeCell: find.wholeCell,
+          matches: [],
+          index: 0,
+          searching: false,
+        },
+      })
+      return
+    }
+
+    set({
+      find: {
+        ...current,
+        query: find.query,
+        replace: find.replace,
+        caseSensitive: find.caseSensitive,
+        wholeCell: find.wholeCell,
+        matches: [],
+        index: 0,
+        searching: true,
+      },
     })
-    return { ...find, matches, index: 0 }
+
+    const model = getModel()
+    const sheet = model.sheet
+    const needle = find.caseSensitive ? find.query : find.query.toLowerCase()
+    const iterator = sheet.cells.entries()
+    const matches: Array<{ sheetId: string; r: number; c: number }> = []
+    const channel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null
+    const yieldToMain = (fn: () => void) => {
+      if (channel) {
+        channel.port1.onmessage = () => fn()
+        channel.port2.postMessage(0)
+      } else {
+        setTimeout(fn, 0)
+      }
+    }
+    // 每片约处理 1.2 万个单元格，既能尽快出结果，也能让输入事件插进来
+    const CHUNK = 12_000
+
+    const finish = () => {
+      if (token !== findScanToken) return
+      const latest = get().find
+      if (
+        latest.query !== find.query ||
+        latest.caseSensitive !== find.caseSensitive ||
+        latest.wholeCell !== find.wholeCell
+      ) {
+        return
+      }
+      set({ find: { ...latest, matches, index: 0, searching: false } })
+      if (matches.length) {
+        const index =
+          preferredIndex === null
+            ? 0
+            : Math.min(Math.max(0, preferredIndex), matches.length - 1)
+        gotoMatch(index)
+      }
+    }
+
+    const step = () => {
+      if (token !== findScanToken) return
+      for (let i = 0; i < CHUNK; i++) {
+        const next = iterator.next()
+        if (next.done) {
+          finish()
+          return
+        }
+        const [k, cell] = next.value
+        const r = Math.floor(k / MAX_COLS)
+        const c = k % MAX_COLS
+        const text = model.displayTextOf(sheet, r, c, cell)
+        if (!text) continue
+        const hay = find.caseSensitive ? text : text.toLowerCase()
+        const hit = find.wholeCell ? hay === needle : hay.includes(needle)
+        if (hit) matches.push({ sheetId: sheet.id, r, c })
+      }
+      yieldToMain(step)
+    }
+
+    if (delay > 0) {
+      findDebounceTimer = setTimeout(() => {
+        findDebounceTimer = null
+        yieldToMain(step)
+      }, delay)
+    } else {
+      yieldToMain(step)
+    }
   }
 
   const commitPending = () => {
     if (get().edit) get().commitEdit('none')
   }
 
+  /** 计算两块区域（可跨工作表）的差异并打开对比结果 */
+  const runCompare = (aSheetId: string, a: Range, bSheetId: string, b: Range) => {
+    const model = getModel()
+    const sheetA = model.getSheet(aSheetId)
+    const sheetB = model.getSheet(bSheetId)
+    if (!sheetA || !sheetB) {
+      notify('对比区域所在的工作表已不存在')
+      set({ compareDraft: null })
+      return
+    }
+    const rows = a.r2 - a.r1 + 1
+    const cols = a.c2 - a.c1 + 1
+    const bRows = b.r2 - b.r1 + 1
+    const bCols = b.c2 - b.c1 + 1
+    if (rows !== bRows || cols !== bCols) {
+      notify(`两块区域大小不一致：${rows}×${cols} 与 ${bRows}×${bCols}`)
+      return
+    }
+    const diffs: CompareDiff[] = []
+    let diffCount = 0
+    const valueKey = (value: { value: unknown; error: string | null }) =>
+      value.error
+        ? 'E:' + value.error
+        : value.value === null || value.value === undefined
+          ? 'N:'
+          : typeof value.value + ':' + String(value.value)
+    for (let dr = 0; dr < rows; dr++) {
+      for (let dc = 0; dc < cols; dc++) {
+        const ar = a.r1 + dr
+        const ac = a.c1 + dc
+        const br = b.r1 + dr
+        const bc = b.c1 + dc
+        const ca = model.computedCell(sheetA, ar, ac)
+        const cb = model.computedCell(sheetB, br, bc)
+        if (valueKey(ca) === valueKey(cb)) continue
+        diffCount++
+        if (diffs.length < 1000) {
+          diffs.push({
+            r: dr,
+            c: dc,
+            aRef: cellLabel(ar, ac),
+            bRef: cellLabel(br, bc),
+            aValue: model.displayText(sheetA, ar, ac),
+            bValue: model.displayText(sheetB, br, bc),
+          })
+        }
+      }
+    }
+    set({
+      compare: { open: true, aSheetId, bSheetId, a, b, diffs, diffCount, equal: diffCount === 0 },
+      compareDraft: null,
+      filterMenu: null,
+      contextMenu: null,
+      find: { ...get().find, open: false },
+    })
+  }
+
   const adopt = (workbook: Workbook, options: { persist?: boolean; message?: string } = {}) => {
     const model = getModel()
     pendingImport = null
+    cancelFindScan()
     autosaveSuspended = options.persist === false
     if (autosaveSuspended) autosaver?.cancel()
     model.reset(workbook)
@@ -433,10 +672,12 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       formatPainter: null,
       filterMenu: null,
       compare: null,
+      compareDraft: null,
       importDialog: null,
       linkDraft: null,
       linkHistory: [],
       editPointing: false,
+      find: { ...get().find, open: false, matches: [], index: 0, searching: false },
     })
     if (options.persist !== false) autosaver?.schedule()
     else autosaver?.cancel()
@@ -463,11 +704,13 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       matches: [],
       index: 0,
       showAll: false,
+      searching: false,
     },
     contextMenu: null,
     formatPainter: null,
     filterMenu: null,
     compare: null,
+    compareDraft: null,
     importDialog: null,
     linkDraft: null,
     linkHistory: [],
@@ -1149,57 +1392,47 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     compareSelections: () => {
       const model = getModel()
       const ranges = model.selection.ranges
-      if (ranges.length < 2) {
-        notify('请按住 Ctrl 拖选两块大小完全相同的区域，再点击区域对比')
+      if (ranges.length >= 2) {
+        runCompare(model.activeSheetId, ranges[0], model.activeSheetId, ranges[1])
         return
       }
-      const a = ranges[0]
-      const b = ranges[1]
-      const rows = a.r2 - a.r1 + 1
-      const cols = a.c2 - a.c1 + 1
-      const bRows = b.r2 - b.r1 + 1
-      const bCols = b.c2 - b.c1 + 1
-      if (rows !== bRows || cols !== bCols) {
-        notify(`两块区域大小不一致：${rows}×${cols} 与 ${bRows}×${bCols}`)
+      if (get().compareDraft) {
+        get().confirmCompare()
         return
       }
-      const sheet = model.sheet
-      const diffs: CompareDiff[] = []
-      let diffCount = 0
-      for (let dr = 0; dr < rows; dr++) {
-        for (let dc = 0; dc < cols; dc++) {
-          const ar = a.r1 + dr
-          const ac = a.c1 + dc
-          const br = b.r1 + dr
-          const bc = b.c1 + dc
-          const ca = model.computedCell(sheet, ar, ac)
-          const cb = model.computedCell(sheet, br, bc)
-          const key = (value: { value: unknown; error: string | null }) =>
-            value.error
-              ? 'E:' + value.error
-              : value.value === null || value.value === undefined
-                ? 'N:'
-                : typeof value.value + ':' + String(value.value)
-          if (key(ca) === key(cb)) continue
-          diffCount++
-          if (diffs.length < 1000) {
-            diffs.push({
-              r: dr,
-              c: dc,
-              aRef: cellLabel(ar, ac),
-              bRef: cellLabel(br, bc),
-              aValue: model.displayText(sheet, ar, ac),
-              bValue: model.displayText(sheet, br, bc),
-            })
-          }
-        }
-      }
+      const range = ranges[0]
+      if (!range) return
       set({
-        compare: { open: true, a, b, diffs, diffCount, equal: diffCount === 0 },
+        compareDraft: { sheetId: model.activeSheetId, range: { ...range } },
+        compare: null,
+        linkDraft: null,
         filterMenu: null,
         contextMenu: null,
         find: { ...get().find, open: false },
       })
+      notify('已选择区域 A，请切换到另一张工作表并框选相同大小的区域，然后点击“开始对比”')
+    },
+
+    confirmCompare: () => {
+      const draft = get().compareDraft
+      if (!draft) return
+      const model = getModel()
+      const rangeB = model.selection.ranges[0]
+      if (!rangeB) {
+        notify('请先在当前工作表框选区域 B')
+        return
+      }
+      if (model.activeSheetId === draft.sheetId) {
+        notify('请切换到另一张工作表并框选区域 B')
+        return
+      }
+      runCompare(draft.sheetId, draft.range, model.activeSheetId, rangeB)
+    },
+
+    cancelCompare: () => {
+      if (!get().compareDraft) return
+      set({ compareDraft: null })
+      notify('已取消区域对比')
     },
 
     closeCompare: () => {
@@ -1238,6 +1471,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         contextMenu: null,
         filterMenu: null,
         compare: null,
+        compareDraft: null,
         formatPainter: null,
         find: { ...get().find, open: false },
       })
@@ -1339,9 +1573,14 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       }
       rendererRef?.setScroll(0, 0)
       const draft = get().linkDraft
+      const compare = get().compare
+      const compareDraft = get().compareDraft
       set({
         linkDraft: draft?.sheetId === id ? null : draft,
         linkHistory: get().linkHistory.filter((jump) => jump.sheetId !== id),
+        compareDraft: compareDraft?.sheetId === id ? null : compareDraft,
+        compare:
+          compare && (compare.aSheetId === id || compare.bSheetId === id) ? null : compare,
       })
     },
 
@@ -1360,9 +1599,15 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     selectSheet: (id) => {
       if (get().edit) get().commitEdit('none')
       if (get().formatPainter) set({ formatPainter: null })
-      set({ filterMenu: null, compare: null })
+      // 跨表对比保留：切到对比涉及的另一张表时继续显示差异
+      const compare = get().compare
+      const keepCompare =
+        compare && (compare.aSheetId === id || compare.bSheetId === id) ? compare : null
+      set({ filterMenu: null, compare: keepCompare })
       getModel().setActiveSheet(id)
       rendererRef?.setScroll(0, 0)
+      const find = get().find
+      if (find.open && find.query) startFindScan(find, 0)
     },
 
     // ------------------------------------------------------------------ 文件
@@ -1405,35 +1650,37 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
     openXlsxBuffer: (buffer, fileName) => {
       commitPending()
+      const token = ++xlsxImportToken
       set({ loading: `正在解析 ${fileName}…` })
       setTimeout(async () => {
         try {
-          const { parseXlsx } = await import('../io/xlsx')
-          const parsed = parseXlsx(buffer)
-          pendingImport = { kind: 'xlsx', parsed }
+          const data = await parseXlsxBuffer(buffer)
+          if (token !== xlsxImportToken) return
+          pendingImport = { kind: 'xlsx', data }
           set({
             importDialog: {
               title: fileName,
               kind: 'xlsx',
-              items: parsed.sheets.map((sheet) => ({
+              items: data.sheets.map((sheet) => ({
                 key: sheet.name,
                 name: sheet.name,
                 rows: sheet.rows,
                 cols: sheet.cols,
               })),
-              selected: parsed.sheets.map((sheet) => sheet.name),
+              selected: data.sheets.map((sheet) => sheet.name),
               append: false,
             },
             contextMenu: null,
             formatPainter: null,
             compare: null,
+            compareDraft: null,
             filterMenu: null,
           })
         } catch (err) {
           console.error(err)
-          notify('文件解析失败，仅支持 .xlsx 格式')
+          if (token === xlsxImportToken) notify('文件解析失败，仅支持 .xlsx 格式')
         } finally {
-          set({ loading: null })
+          if (token === xlsxImportToken) set({ loading: null })
         }
       }, 30)
     },
@@ -1474,6 +1721,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
             contextMenu: null,
             formatPainter: null,
             compare: null,
+            compareDraft: null,
             filterMenu: null,
           })
         } catch (err) {
@@ -1521,10 +1769,17 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const selected = new Set(dialog.selected)
       let source: Workbook
       if (pending.kind === 'xlsx') {
-        source = pending.parsed.workbook
-        if (!dialog.append) {
-          source.retainSheets(dialog.items.filter((item) => selected.has(item.key)).map((item) => item.name))
+        const names = new Set(
+          dialog.items.filter((item) => selected.has(item.key)).map((item) => item.name),
+        )
+        let doc: SerializedDoc
+        try {
+          doc = JSON.parse(pending.data.json) as SerializedDoc
+        } catch {
+          notify('xlsx 数据已损坏，无法导入')
+          return
         }
+        source = workbookFromDoc(doc, names)
       } else {
         source = new Workbook(false)
         for (const entry of pending.entries) {
@@ -1609,33 +1864,43 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
     openFind: () => {
       commitPending()
+      const find = get().find
       set({
-        find: { ...get().find, open: true },
+        find: { ...find, open: true },
         contextMenu: null,
         formatPainter: null,
         compare: null,
+        compareDraft: null,
         filterMenu: null,
       })
+      // 重新打开时后台刷新当前工作表的匹配，避免读取旧结果
+      if (find.query) startFindScan(find, 0)
     },
 
     closeFind: () => {
-      set({ find: { ...get().find, open: false, showAll: false } })
+      cancelFindScan()
+      set({ find: { ...get().find, open: false, showAll: false, searching: false } })
     },
 
     updateFind: (patch) => {
-      const find = recomputeFind({ ...get().find, ...patch })
-      set({ find })
-      if (find.matches.length) gotoMatch(0)
+      const next = { ...get().find, ...patch }
+      const searchChanged =
+        patch.query !== undefined ||
+        patch.caseSensitive !== undefined ||
+        patch.wholeCell !== undefined
+      if (!searchChanged) {
+        // 只改替换内容时不应触发重新查找
+        set({ find: next })
+        return
+      }
+      startFindScan(next)
     },
 
     findNext: (dir = 1) => {
       const find = get().find
+      if (find.searching) return
       if (!find.matches.length) {
-        if (find.query) {
-          const next = recomputeFind(find)
-          set({ find: next })
-          if (next.matches.length) gotoMatch(0)
-        }
+        if (find.query) startFindScan(find, 0)
         return
       }
       gotoMatch(find.index + dir)
@@ -1644,12 +1909,9 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     toggleFindAll: () => {
       const find = get().find
       const showAll = !find.showAll
-      if (showAll && find.query) {
-        const updated = recomputeFind(find)
-        set({ find: { ...updated, showAll } })
-        if (updated.matches.length) gotoMatch(0)
-      } else {
-        set({ find: { ...find, showAll } })
+      set({ find: { ...find, showAll } })
+      if (showAll && find.query && !find.matches.length && !find.searching) {
+        startFindScan(find, 0)
       }
     },
 
@@ -1670,11 +1932,8 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const pattern = new RegExp(escapeRegex(find.query), find.caseSensitive ? '' : 'gi')
       const next = raw.replace(pattern, find.replace)
       if (next !== raw) model.setCellInput(sheet, match.r, match.c, next)
-      const updated = recomputeFind({ ...find })
-      set({ find: updated })
-      if (updated.matches.length) {
-        gotoMatch(Math.min(find.index, updated.matches.length - 1))
-      }
+      // 后台重新计算匹配，避免替换后同步扫描大表造成卡顿
+      startFindScan(find, 0, find.index)
     },
 
     replaceAll: () => {
@@ -1713,9 +1972,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         if (sheet) model.writeCells(sheet, drafts, '全部替换')
       }
       notify(`已替换 ${count} 处`)
-      const updated = recomputeFind({ ...find })
-      set({ find: updated })
-      if (updated.matches.length) gotoMatch(0)
+      startFindScan(find, 0, 0)
     },
 
     // ------------------------------------------------------------------ 其他

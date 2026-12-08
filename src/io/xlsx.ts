@@ -536,7 +536,7 @@ export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
         if (sid !== undefined) cell.s = sid
       }
       if (cell.v === undefined && cell.f === undefined && cell.s === undefined) continue
-      sheet.setRaw(r, c, cell)
+      sheet.loadCell(r, c, cell)
     }
 
     // 只有样式、没有值的单元格（例如整块填色）也要保留

@@ -19,7 +19,7 @@ export function createBenchmarkWorkbook(rows = 200_000): Workbook {
   const moneyStyle = wb.styles.intern({ numFmt: 'currency' })
 
   const headers = ['编号', '日期', '地区', '销售额', '成本', '利润']
-  headers.forEach((h, c) => sheet.setRaw(0, c, { v: h, s: headerStyle }))
+  headers.forEach((h, c) => sheet.loadCell(0, c, { v: h, s: headerStyle }))
   sheet.rowAxis.setSize(0, 30)
   sheet.freezeRows = 1
   const widths = [90, 110, 100, 130, 130, 130]
@@ -34,12 +34,12 @@ export function createBenchmarkWorkbook(rows = 200_000): Workbook {
     const r = i + 1
     const amount = 120 + ((i * 37) % 8800) + ((i % 13) * 9.5)
     const cost = amount * (0.45 + ((i % 9) / 40))
-    sheet.setRaw(r, 0, { v: i + 1, s: intStyle })
-    sheet.setRaw(r, 1, { v: dayBase + (i % 900), s: dateStyle })
-    sheet.setRaw(r, 2, { v: regions[i % regions.length] })
-    sheet.setRaw(r, 3, { v: Math.round(amount * 100) / 100, s: moneyStyle })
-    sheet.setRaw(r, 4, { v: Math.round(cost * 100) / 100, s: moneyStyle })
-    sheet.setRaw(r, 5, { v: Math.round((amount - cost) * 100) / 100, s: moneyStyle })
+    sheet.loadCell(r, 0, { v: i + 1, s: intStyle })
+    sheet.loadCell(r, 1, { v: dayBase + (i % 900), s: dateStyle })
+    sheet.loadCell(r, 2, { v: regions[i % regions.length] })
+    sheet.loadCell(r, 3, { v: Math.round(amount * 100) / 100, s: moneyStyle })
+    sheet.loadCell(r, 4, { v: Math.round(cost * 100) / 100, s: moneyStyle })
+    sheet.loadCell(r, 5, { v: Math.round((amount - cost) * 100) / 100, s: moneyStyle })
   }
   return wb
 }

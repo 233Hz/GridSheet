@@ -79,11 +79,15 @@ export function serializeWorkbook(workbook: Workbook, activeSheetId: string): Se
   }
 }
 
-export function workbookFromDoc(doc: SerializedDoc): Workbook {
+export function workbookFromDoc(
+  doc: SerializedDoc,
+  onlyNames?: ReadonlySet<string>,
+): Workbook {
   const workbook = new Workbook(false)
   workbook.styles.load(doc.styles ?? [])
   let fallbackName = 1
   for (const data of doc.sheets ?? []) {
+    if (onlyNames && !onlyNames.has(data.name)) continue
     const sheet = workbook.addSheet(data.name || `工作表${fallbackName++}`)
     if (data.color) sheet.color = data.color
     sheet.freezeRows = data.freezeRows ?? 0
@@ -94,7 +98,7 @@ export function workbookFromDoc(doc: SerializedDoc): Workbook {
       if (f !== null && f !== undefined && f !== '') cell.f = f
       if (s !== null && s !== undefined) cell.s = s
       if (cell.v === undefined && cell.f === undefined && cell.s === undefined) continue
-      sheet.setRaw(r, c, cell)
+      sheet.loadCell(r, c, cell)
     }
     if (data.merges?.length) {
       sheet.setMerges(
@@ -141,5 +145,32 @@ export function encodeDoc(doc: SerializedDoc): Uint8Array {
 export function decodeDoc(bytes: Uint8Array | ArrayBuffer): SerializedDoc {
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
   const json = strFromU8(gunzipSync(data))
+  return JSON.parse(json) as SerializedDoc
+}
+
+function hasStreamCompression(): boolean {
+  return typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined'
+}
+
+/**
+ * 异步 gzip 编码：优先使用浏览器原生 CompressionStream，
+ * 压缩过程不阻塞主线程；不支持时退回同步实现。
+ */
+export async function encodeDocAsync(doc: SerializedDoc): Promise<Uint8Array> {
+  if (!hasStreamCompression()) return encodeDoc(doc)
+  const json = JSON.stringify(doc)
+  const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'))
+  const buffer = await new Response(stream).arrayBuffer()
+  return new Uint8Array(buffer)
+}
+
+/** 异步 gzip 解码，减少打开大文档时的主线程阻塞 */
+export async function decodeDocAsync(bytes: Uint8Array | ArrayBuffer): Promise<SerializedDoc> {
+  if (!hasStreamCompression()) return decodeDoc(bytes)
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+  const stream = new Blob([data as unknown as BlobPart])
+    .stream()
+    .pipeThrough(new DecompressionStream('gzip'))
+  const json = await new Response(stream).text()
   return JSON.parse(json) as SerializedDoc
 }

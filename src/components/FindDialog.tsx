@@ -45,7 +45,7 @@ export function FindDialog() {
         <input
           ref={queryRef}
           className="find-input"
-          placeholder="查找内容"
+          placeholder="查找当前工作表"
           value={find.query}
           onChange={(event) => store.updateFind({ query: event.target.value })}
           onKeyDown={(event) => {
@@ -59,7 +59,11 @@ export function FindDialog() {
           }}
         />
         <span className="find-count">
-          {find.matches.length ? `${find.index + 1} / ${find.matches.length}` : '无结果'}
+          {find.searching
+            ? '查找中…'
+            : find.matches.length
+              ? `${find.index + 1} / ${find.matches.length}`
+              : '无结果'}
         </span>
       </div>
       <div className="find-row">
@@ -150,12 +154,14 @@ export function FindDialog() {
 
       {find.showAll ? (
         <div className="find-results">
-          {results.length === 0 ? (
+          {find.searching ? (
+            <div className="find-empty">查找中…</div>
+          ) : results.length === 0 ? (
             <div className="find-empty">没有匹配结果</div>
           ) : (
             <>
               <div className="find-results-head">
-                全部结果 · 共 {find.matches.length} 处
+                当前工作表 · 共 {find.matches.length} 处
                 {find.matches.length > results.length ? `，显示前 ${results.length} 处` : ''}
               </div>
               {results.map((result, index) => (

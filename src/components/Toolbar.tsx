@@ -208,7 +208,7 @@ export function Toolbar() {
           <Filter size={15} />
         </ToolButton>
         <ToolButton
-          title="区域数据对比（按住 Ctrl 拖选两块相同大小的区域）"
+          title="区域数据对比（Ctrl 拖选两块区域，或先选区域 A 再切表选区域 B）"
           onClick={() => store.compareSelections()}
         >
           <GitCompare size={16} />

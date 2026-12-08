@@ -11,6 +11,7 @@ import { FilterMenu } from './components/FilterMenu'
 import { CompareDialog } from './components/CompareDialog'
 import { ImportDialog } from './components/ImportDialog'
 import { RelationBar } from './components/RelationBar'
+import { CompareBar } from './components/CompareBar'
 import { useEditorStore } from './store/editorStore'
 
 export default function App() {
@@ -63,6 +64,7 @@ export default function App() {
       <CompareDialog />
       <ImportDialog />
       <RelationBar />
+      <CompareBar />
       <ContextMenu />
       {toast ? (
         <div className="toast" key={toast.id}>

@@ -6,9 +6,11 @@ import {
   MAX_ROWS,
   clamp,
   colLabel,
+  key,
   keyCol,
 } from '../core/types'
 import type { EditorModel } from '../core/model'
+import { formatNumber } from '../core/format'
 import { readGridTheme } from './theme'
 import type { GridTheme } from './theme'
 
@@ -46,6 +48,13 @@ interface ScrollbarMetrics {
   thumb: number
   thumbSize: number
 }
+
+/** 内容末端额外预留的空白，占视口的比例 */
+const SCROLL_TAIL_RATIO = 0.5
+/** 滚动范围至少容纳的视口数，保证空表 / 少量内容也能平滑滚动 */
+const MIN_SCROLL_VIEWPORTS = 2
+/** 滚动条滑块最小长度 */
+const MIN_SCROLLBAR_THUMB = 28
 
 /**
  * Canvas 2D 表格渲染器。
@@ -90,6 +99,11 @@ export class GridRenderer {
   private raf = 0
   private textWidthCache = new Map<string, number>()
   private wrapCache = new Map<string, string[]>()
+  private findSet: Set<number> | null = null
+  private findSetSource: Pos[] | null = null
+  /** 导航到内容范围之外时临时扩展的滚动上限（如名称框跳转、Ctrl+方向键） */
+  private navScrollX = 0
+  private navScrollY = 0
 
   constructor(canvas: HTMLCanvasElement, model: EditorModel) {
     this.canvas = canvas
@@ -151,13 +165,49 @@ export class GridRenderer {
   }
 
   get maxScrollX(): number {
-    const total = this.sheet.colAxis.total() * this.zoom
-    return Math.max(0, total - this.width + HEADER_WIDTH)
+    return Math.max(this.nominalMaxScrollX(), this.navScrollX)
   }
 
   get maxScrollY(): number {
-    const total = this.sheet.rowAxis.total() * this.zoom
-    return Math.max(0, total - this.height + HEADER_HEIGHT)
+    return Math.max(this.nominalMaxScrollY(), this.navScrollY)
+  }
+
+  /** 可滚动的横向视口长度（扣除冻结列与滚动条留白） */
+  private get scrollViewportX(): number {
+    return Math.max(1, this.width - HEADER_WIDTH - 2 - this.freezeWidth)
+  }
+
+  private get scrollViewportY(): number {
+    return Math.max(1, this.height - HEADER_HEIGHT - 2 - this.freezeHeight)
+  }
+
+  /** 横向可滚动内容总长度（含末端留白），由已用区域决定 */
+  private scrollContentX(): number {
+    const used = this.sheet.usedBounds()
+    const end = Math.max(
+      0,
+      this.sheet.colAxis.offset(used.maxCol + 1) * this.zoom - this.freezeWidth,
+    )
+    const viewport = this.scrollViewportX
+    return Math.max(end + viewport * SCROLL_TAIL_RATIO, viewport * MIN_SCROLL_VIEWPORTS)
+  }
+
+  private scrollContentY(): number {
+    const used = this.sheet.usedBounds()
+    const end = Math.max(
+      0,
+      this.sheet.rowAxis.offset(used.maxRow + 1) * this.zoom - this.freezeHeight,
+    )
+    const viewport = this.scrollViewportY
+    return Math.max(end + viewport * SCROLL_TAIL_RATIO, viewport * MIN_SCROLL_VIEWPORTS)
+  }
+
+  private nominalMaxScrollX(): number {
+    return Math.max(0, this.scrollContentX() - this.scrollViewportX)
+  }
+
+  private nominalMaxScrollY(): number {
+    return Math.max(0, this.scrollContentY() - this.scrollViewportY)
   }
 
   colWidth(c: number): number {
@@ -344,8 +394,12 @@ export class GridRenderer {
   // ------------------------------------------------------------------ 滚动
 
   clampScroll(): void {
-    this.scrollX = clamp(this.scrollX, 0, this.maxScrollX)
-    this.scrollY = clamp(this.scrollY, 0, this.maxScrollY)
+    const nominalX = this.nominalMaxScrollX()
+    const nominalY = this.nominalMaxScrollY()
+    if (this.scrollX <= nominalX) this.navScrollX = 0
+    if (this.scrollY <= nominalY) this.navScrollY = 0
+    this.scrollX = clamp(this.scrollX, 0, Math.max(nominalX, this.navScrollX))
+    this.scrollY = clamp(this.scrollY, 0, Math.max(nominalY, this.navScrollY))
   }
 
   scrollBy(dx: number, dy: number): void {
@@ -381,6 +435,9 @@ export class GridRenderer {
       if (y < topBound) this.scrollY += y - topBound
       else if (y + h > bottomBound) this.scrollY += y + h - bottomBound
     }
+    // 目标单元格可能在已用区域之外，临时扩展滚动范围以保证能滚动到它
+    this.navScrollX = Math.max(this.navScrollX, this.scrollX)
+    this.navScrollY = Math.max(this.navScrollY, this.scrollY)
     this.clampScroll()
     this.requestDraw()
   }
@@ -393,6 +450,8 @@ export class GridRenderer {
       c >= fc ? Math.max(0, (sheet.colAxis.offset(c) - sheet.colAxis.offset(fc)) * this.zoom) : 0
     this.scrollY =
       r >= fr ? Math.max(0, (sheet.rowAxis.offset(r) - sheet.rowAxis.offset(fr)) * this.zoom) : 0
+    this.navScrollX = Math.max(this.navScrollX, this.scrollX)
+    this.navScrollY = Math.max(this.navScrollY, this.scrollY)
     this.clampScroll()
     this.requestDraw()
   }
@@ -423,11 +482,10 @@ export class GridRenderer {
     const trackX = HEADER_WIDTH
     const trackW = this.width - HEADER_WIDTH - 2
     if (trackW <= 20) return null
-    const content = this.sheet.colAxis.total() * this.zoom - this.freezeWidth
-    const viewport = trackW
-    const ratio = clamp(viewport / content, 0, 1)
-    const thumbW = Math.max(28, trackW * ratio)
-    const pos = max > 0 ? (this.scrollX / max) * (trackW - thumbW) : 0
+    const viewport = this.scrollViewportX
+    const ratio = clamp(viewport / (max + viewport), 0, 1)
+    const thumbW = Math.min(trackW, Math.max(MIN_SCROLLBAR_THUMB, trackW * ratio))
+    const pos = (this.scrollX / max) * (trackW - thumbW)
     return { track: trackX, trackSize: trackW, thumb: trackX + pos, thumbSize: thumbW }
   }
 
@@ -437,30 +495,29 @@ export class GridRenderer {
     const trackY = HEADER_HEIGHT
     const trackH = this.height - HEADER_HEIGHT - 2
     if (trackH <= 20) return null
-    const content = this.sheet.rowAxis.total() * this.zoom - this.freezeHeight
-    const viewport = trackH
-    const ratio = clamp(viewport / content, 0, 1)
-    const thumbH = Math.max(28, trackH * ratio)
-    const pos = max > 0 ? (this.scrollY / max) * (trackH - thumbH) : 0
+    const viewport = this.scrollViewportY
+    const ratio = clamp(viewport / (max + viewport), 0, 1)
+    const thumbH = Math.min(trackH, Math.max(MIN_SCROLLBAR_THUMB, trackH * ratio))
+    const pos = (this.scrollY / max) * (trackH - thumbH)
     return { track: trackY, trackSize: trackH, thumb: trackY + pos, thumbSize: thumbH }
   }
 
-  scrollFromHScrollbar(x: number): void {
+  scrollFromHScrollbar(x: number, grab = 0): void {
     const metrics = this.hScrollbarMetrics()
     if (!metrics) return
     const span = metrics.trackSize - metrics.thumbSize
     if (span <= 0) return
-    const ratio = clamp((x - metrics.thumb) / span, 0, 1)
+    const ratio = clamp((x - grab - metrics.track) / span, 0, 1)
     this.scrollX = ratio * this.maxScrollX
     this.requestDraw()
   }
 
-  scrollFromVScrollbar(y: number): void {
+  scrollFromVScrollbar(y: number, grab = 0): void {
     const metrics = this.vScrollbarMetrics()
     if (!metrics) return
     const span = metrics.trackSize - metrics.thumbSize
     if (span <= 0) return
-    const ratio = clamp((y - metrics.thumb) / span, 0, 1)
+    const ratio = clamp((y - grab - metrics.track) / span, 0, 1)
     this.scrollY = ratio * this.maxScrollY
     this.requestDraw()
   }
@@ -543,18 +600,28 @@ export class GridRenderer {
     ctx.rect(clip.x, clip.y, clip.w, clip.h)
     ctx.clip()
 
-    // 1. 背景
+    // 1. 背景（用户填充色 + 查找高亮都画在文字下方，避免遮住内容）
+    const find = this.findLookup()
     for (const row of rows) {
       for (const col of cols) {
         const merge = sheet.getMergeAt(row.r, col.c)
-        const cell = merge ? sheet.get(merge.r1, merge.c1) : sheet.get(row.r, col.c)
+        const rr = merge ? merge.r1 : row.r
+        const cc = merge ? merge.c1 : col.c
+        const cell = sheet.get(rr, cc)
         const style = styles.get(cell?.s)
-        if (!style.bg) continue
+        const matched = find !== null && find.has(key(rr, cc))
+        if (!style?.bg && !matched) continue
         const rect = merge
           ? this.mergeRect(merge)
           : { x: col.x, y: row.y, w: col.w, h: row.h }
-        ctx.fillStyle = style.bg
-        ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+        if (style?.bg) {
+          ctx.fillStyle = style.bg
+          ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+        }
+        if (matched) {
+          ctx.fillStyle = this.theme.findCellBg
+          ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+        }
       }
     }
 
@@ -637,7 +704,17 @@ export class GridRenderer {
         : { value: (cell.v ?? null) as string | number | boolean | null, error: null }
     const isNumeric = !computed.error && typeof computed.value === 'number'
     const isBoolean = !computed.error && typeof computed.value === 'boolean'
-    const text = this.model.displayText(this.sheet, r, c)
+    const text = computed.error
+      ? computed.error
+      : computed.value === null || computed.value === undefined
+        ? ''
+        : typeof computed.value === 'number'
+          ? formatNumber(computed.value, style.numFmt)
+          : typeof computed.value === 'boolean'
+            ? computed.value
+              ? 'TRUE'
+              : 'FALSE'
+            : String(computed.value)
     if (!text) return
 
     const fontSize = (style.fontSize ?? 13) * this.zoom
@@ -802,13 +879,21 @@ export class GridRenderer {
     ctx.setLineDash([])
   }
 
+  /** 查找匹配单元格集合，按 findCells 引用缓存，滚动重绘时不重复构建 */
+  private findLookup(): Set<number> | null {
+    if (this.findSetSource !== this.findCells) {
+      this.findSetSource = this.findCells
+      this.findSet = this.findCells.length
+        ? new Set(this.findCells.map((pos) => key(pos.r, pos.c)))
+        : null
+    }
+    return this.findSet
+  }
+
   /** 查找匹配 / 公式引用高亮 */
   private drawOverlays(): void {
     if (
-      (!this.findCells.length &&
-        !this.formulaRefs.length &&
-        !this.diffCells.length &&
-        !this.pointRange) ||
+      (!this.formulaRefs.length && !this.diffCells.length && !this.pointRange) ||
       !this.width
     ) {
       return
@@ -820,18 +905,6 @@ export class GridRenderer {
     ctx.beginPath()
     ctx.rect(left, top, Math.max(0, this.width - left), Math.max(0, this.height - top))
     ctx.clip()
-
-    if (this.findCells.length) {
-      ctx.fillStyle = this.theme.headerActiveBg
-      let drawn = 0
-      for (const pos of this.findCells) {
-        if (drawn++ > 6000) break
-        const rect = this.cellRect(pos.r, pos.c)
-        if (rect.x > this.width || rect.y > this.height) continue
-        if (rect.x + rect.w < left || rect.y + rect.h < top) continue
-        ctx.fillRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
-      }
-    }
 
     if (this.diffCells.length) {
       ctx.strokeStyle = this.theme.danger

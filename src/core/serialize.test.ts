@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Workbook } from './workbook'
 import { EditorModel } from './model'
-import { decodeDoc, encodeDoc, serializeWorkbook, workbookFromDoc } from './serialize'
+import { decodeDoc, decodeDocAsync, encodeDoc, encodeDocAsync, serializeWorkbook, workbookFromDoc } from './serialize'
 
 describe('序列化 / 反序列化', () => {
   it('保留单元格、样式、合并、冻结与尺寸', () => {
@@ -49,6 +49,30 @@ describe('序列化 / 反序列化', () => {
     expect(bytes.length).toBeGreaterThan(0)
     const decoded = decodeDoc(bytes)
     expect(decoded.sheets[0].cells[0][2]).toBe('hello')
+  })
+
+  it('异步 gzip 编码可还原', async () => {
+    const workbook = new Workbook(true)
+    workbook.sheets[0].setRaw(0, 0, { v: 'hello' })
+    const doc = serializeWorkbook(workbook, workbook.sheets[0].id)
+    const bytes = await encodeDocAsync(doc)
+    expect(bytes.length).toBeGreaterThan(0)
+    // 与同步 fflate 实现互通，兼容不支持 CompressionStream 的浏览器
+    expect(decodeDoc(bytes).sheets[0].cells[0][2]).toBe('hello')
+    const decoded = await decodeDocAsync(bytes)
+    expect(decoded.sheets[0].cells[0][2]).toBe('hello')
+  })
+
+  it('可只还原指定工作表', () => {
+    const workbook = new Workbook(false)
+    const a = workbook.addSheet('A表')
+    a.setRaw(0, 0, { v: 'a' })
+    const b = workbook.addSheet('B表')
+    b.setRaw(0, 0, { v: 'b' })
+    const doc = serializeWorkbook(workbook, a.id)
+    const restored = workbookFromDoc(doc, new Set(['B表']))
+    expect(restored.sheets.map((sheet) => sheet.name)).toEqual(['B表'])
+    expect(restored.sheets[0].get(0, 0)?.v).toBe('b')
   })
 
   it('保留工作表关联并在加载后重新映射', () => {

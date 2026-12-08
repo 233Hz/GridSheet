@@ -26,8 +26,8 @@ type DragState =
       initialSize: number
       size: number
     }
-  | { kind: 'hScroll'; pointerId: number }
-  | { kind: 'vScroll'; pointerId: number }
+  | { kind: 'hScroll'; pointerId: number; grab: number }
+  | { kind: 'vScroll'; pointerId: number; grab: number }
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -270,15 +270,19 @@ export class EditorInteractions {
         break
       }
       case 'hScrollbar': {
-        this.drag = { kind: 'hScroll', pointerId: e.pointerId }
+        const metrics = this.renderer.hScrollbarMetrics()
+        const grab = metrics ? clamp(x - metrics.thumb, 0, metrics.thumbSize) : 0
+        this.drag = { kind: 'hScroll', pointerId: e.pointerId, grab }
         this.canvas.setPointerCapture(e.pointerId)
-        this.renderer.scrollFromHScrollbar(x)
+        this.renderer.scrollFromHScrollbar(x, grab)
         break
       }
       case 'vScrollbar': {
-        this.drag = { kind: 'vScroll', pointerId: e.pointerId }
+        const metrics = this.renderer.vScrollbarMetrics()
+        const grab = metrics ? clamp(y - metrics.thumb, 0, metrics.thumbSize) : 0
+        this.drag = { kind: 'vScroll', pointerId: e.pointerId, grab }
         this.canvas.setPointerCapture(e.pointerId)
-        this.renderer.scrollFromVScrollbar(y)
+        this.renderer.scrollFromVScrollbar(y, grab)
         break
       }
       case 'body': {
@@ -455,10 +459,10 @@ export class EditorInteractions {
         break
       }
       case 'hScroll':
-        this.renderer.scrollFromHScrollbar(x)
+        this.renderer.scrollFromHScrollbar(x, this.drag.grab)
         break
       case 'vScroll':
-        this.renderer.scrollFromVScrollbar(y)
+        this.renderer.scrollFromVScrollbar(y, this.drag.grab)
         break
     }
     void store

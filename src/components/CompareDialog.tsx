@@ -1,11 +1,15 @@
 import { CheckCircle2, X, XCircle } from 'lucide-react'
 import { rangeLabel } from '../core/types'
-import { useEditorStore } from '../store/editorStore'
+import { getModel, useEditorStore } from '../store/editorStore'
 
 export function CompareDialog() {
   const compare = useEditorStore((state) => state.compare)
   const store = useEditorStore.getState()
   if (!compare) return null
+  const model = getModel()
+  const sheetA = model.getSheet(compare.aSheetId)
+  const sheetB = model.getSheet(compare.bSheetId)
+  const crossSheet = compare.aSheetId !== compare.bSheetId
   const rows = compare.a.r2 - compare.a.r1 + 1
   const cols = compare.a.c2 - compare.a.c1 + 1
   const shown = compare.diffs.slice(0, 300)
@@ -22,10 +26,12 @@ export function CompareDialog() {
       <div className="compare-ranges">
         <div>
           <span className="compare-tag">区域 A</span>
+          {sheetA ? `${sheetA.name}!` : ''}
           {rangeLabel(compare.a)}
         </div>
         <div>
           <span className="compare-tag">区域 B</span>
+          {sheetB ? `${sheetB.name}!` : ''}
           {rangeLabel(compare.b)}
         </div>
         <div className="compare-size">
@@ -66,7 +72,11 @@ export function CompareDialog() {
       )}
 
       <div className="compare-footer">
-        <span>差异单元格已在表格中用深色边框标出</span>
+        <span>
+          {crossSheet
+            ? '差异单元格已标注在各自工作表中，切换工作表即可查看另一侧'
+            : '差异单元格已在表格中用深色边框标出'}
+        </span>
         <button type="button" className="btn primary" onClick={() => store.closeCompare()}>
           关闭
         </button>

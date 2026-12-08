@@ -209,7 +209,11 @@ export class EditorModel {
   }
 
   displayText(sheet: Sheet, r: number, c: number): string {
-    const cell = sheet.get(r, c)
+    return this.displayTextOf(sheet, r, c, sheet.get(r, c))
+  }
+
+  /** 已持有 cell 时的显示文本，避免再次按坐标查找 */
+  displayTextOf(sheet: Sheet, r: number, c: number, cell: Cell | undefined): string {
     if (!cell) return ''
     const computed = this.engine.getComputed(sheet, r, c, cell)
     if (computed.error) return computed.error
@@ -1093,11 +1097,53 @@ export class EditorModel {
     this.bump()
   }
 
-  /** 载入后确保所有含公式的表完成一次计算 */
+  /** 载入后确保含公式的表完成一次计算（只同步公式表及其静态引用的表） */
   syncAllFormulas(): void {
-    if (!this.workbookHasFormulas()) return
-    for (const sheet of this.workbook.sheets) this.engine.syncSheet(sheet)
+    const sheets = this.formulaSyncSheets()
+    if (!sheets.length) return
+    for (const sheet of sheets) this.engine.syncSheet(sheet)
     this.bump()
+  }
+
+  /**
+   * 找出需要进入公式引擎的工作表：
+   * - 含公式的表；
+   * - 被公式跨表引用的表（如 `=数据!A1`、`='数据 2'!A1`）；
+   * - 出现 INDIRECT 等动态引用时无法静态判断，保守地同步全部表。
+   */
+  private formulaSyncSheets(): Sheet[] {
+    const sheets = this.workbook.sheets
+    const formulaSheets = sheets.filter((sheet) => sheet.formulaCount > 0)
+    if (!formulaSheets.length) return []
+    if (formulaSheets.length === sheets.length) return formulaSheets
+
+    const needles = sheets.map((sheet) => {
+      const lower = sheet.name.toLowerCase()
+      return {
+        sheet,
+        plain: lower + '!',
+        quoted: "'" + lower.replace(/'/g, "''") + "'!",
+      }
+    })
+    const referenced = new Set<Sheet>()
+    for (const sheet of formulaSheets) {
+      for (const cell of sheet.cells.values()) {
+        const formula = cell.f
+        if (formula === undefined) continue
+        if (!formula.includes('!') && !formula.toLowerCase().includes('indirect(')) continue
+        const lower = formula.toLowerCase()
+        if (lower.includes('indirect(')) return sheets
+        for (const needle of needles) {
+          if (needle.sheet === sheet) continue
+          if (lower.includes(needle.plain) || lower.includes(needle.quoted)) {
+            referenced.add(needle.sheet)
+          }
+        }
+      }
+    }
+    const needed = new Set<Sheet>(formulaSheets)
+    for (const sheet of referenced) needed.add(sheet)
+    return sheets.filter((sheet) => needed.has(sheet))
   }
 
   // ------------------------------------------------------------------ 查找
@@ -1106,14 +1152,14 @@ export class EditorModel {
     const out: Array<{ sheetId: string; r: number; c: number }> = []
     if (!query) return out
     const needle = options.caseSensitive ? query : query.toLowerCase()
-    for (const sheet of this.workbook.sheets) {
-      for (const [k, cell] of sheet.cells) {
-        const text = this.displayText(sheet, keyRowSafe(k), keyCol(k))
-        if (!text) continue
-        const hay = options.caseSensitive ? text : text.toLowerCase()
-        const hit = options.wholeCell ? hay === needle : hay.includes(needle)
-        if (hit) out.push({ sheetId: sheet.id, r: keyRowSafe(k), c: keyCol(k) })
-      }
+    // 查找只针对当前工作表
+    const sheet = this.sheet
+    for (const [k, cell] of sheet.cells) {
+      const text = this.displayTextOf(sheet, keyRowSafe(k), keyCol(k), cell)
+      if (!text) continue
+      const hay = options.caseSensitive ? text : text.toLowerCase()
+      const hit = options.wholeCell ? hay === needle : hay.includes(needle)
+      if (hit) out.push({ sheetId: sheet.id, r: keyRowSafe(k), c: keyCol(k) })
     }
     return out
   }

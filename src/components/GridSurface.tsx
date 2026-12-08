@@ -31,6 +31,8 @@ export function GridSurface() {
     const detach = interactions.attach()
 
     let theme = useEditorStore.getState().theme
+    let findSource: Array<{ sheetId: string; r: number; c: number }> | null = null
+    let findSheetId = ''
     const unsubscribe = useEditorStore.subscribe((state) => {
       if (state.theme !== theme) {
         theme = state.theme
@@ -44,18 +46,31 @@ export function GridSurface() {
       renderer.formulaRefs = formula.trimStart().startsWith('=')
         ? parseFormulaRefs(formula)
         : []
-      renderer.findCells =
-        state.find.open && state.find.matches.length
-          ? state.find.matches
-              .filter((match) => match.sheetId === model.activeSheetId)
-              .map((match) => ({ r: match.r, c: match.c }))
-          : []
+      // 结果数组不变时（仅切换 index）不重复过滤几十万条匹配
+      const findMatches = state.find.open ? state.find.matches : null
+      if (findMatches !== findSource || model.activeSheetId !== findSheetId) {
+        findSource = findMatches
+        findSheetId = model.activeSheetId
+        renderer.findCells =
+          findMatches && findMatches.length
+            ? findMatches
+                .filter((match) => match.sheetId === model.activeSheetId)
+                .map((match) => ({ r: match.r, c: match.c }))
+            : []
+      }
       renderer.diffCells =
         state.compare && state.compare.open
-          ? state.compare.diffs.flatMap((diff) => [
-              { r: state.compare!.a.r1 + diff.r, c: state.compare!.a.c1 + diff.c },
-              { r: state.compare!.b.r1 + diff.r, c: state.compare!.b.c1 + diff.c },
-            ])
+          ? state.compare.diffs.flatMap((diff) => {
+              const cells: Array<{ r: number; c: number }> = []
+              const compare = state.compare!
+              if (compare.aSheetId === model.activeSheetId) {
+                cells.push({ r: compare.a.r1 + diff.r, c: compare.a.c1 + diff.c })
+              }
+              if (compare.bSheetId === model.activeSheetId) {
+                cells.push({ r: compare.b.r1 + diff.r, c: compare.b.c1 + diff.c })
+              }
+              return cells
+            })
           : []
       renderer.linkRanges = model.workbook.links
         .flatMap((link) => [link.a, link.b])

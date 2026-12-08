@@ -50,6 +50,42 @@ describe('EditorModel 单元格与公式', () => {
   })
 })
 
+describe('查找', () => {
+  it('只返回当前工作表的匹配', () => {
+    const { workbook, sheet, model } = setup()
+    model.setCellInput(sheet, 0, 0, '100')
+    const sheet2 = workbook.addSheet('Sheet2')
+    model.setCellInput(sheet2, 0, 0, '100')
+    const first = model.findMatches('100')
+    expect(first).toHaveLength(1)
+    expect(first[0].sheetId).toBe(sheet.id)
+    model.setActiveSheet(sheet2.id)
+    const second = model.findMatches('100')
+    expect(second).toHaveLength(1)
+    expect(second[0].sheetId).toBe(sheet2.id)
+  })
+})
+
+describe('公式同步范围', () => {
+  it('只同步含公式的表和被公式引用的表', () => {
+    const workbook = new Workbook(false)
+    const untouched = workbook.addSheet('未使用')
+    untouched.setRaw(0, 0, { v: 1 })
+    const data = workbook.addSheet('数据')
+    data.setRaw(0, 0, { v: 10 })
+    const calc = workbook.addSheet('汇总')
+    calc.setRaw(0, 0, { f: "'数据'!A1+1" })
+    const model = new EditorModel(workbook)
+
+    model.syncAllFormulas()
+
+    expect(model.engine.isDirty(calc)).toBe(false)
+    expect(model.engine.isDirty(data)).toBe(false)
+    expect(model.engine.isDirty(untouched)).toBe(true)
+    expect(model.displayText(calc, 0, 0)).toBe('11')
+  })
+})
+
 describe('结构操作', () => {
   it('插入与删除行', () => {
     const { model, sheet } = setup()

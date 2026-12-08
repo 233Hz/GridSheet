@@ -81,6 +81,14 @@ export class Sheet {
     return true
   }
 
+  /** 反序列化专用：批量写入单元格，跳过重复检查与删除逻辑 */
+  loadCell(r: number, c: number, cell: Cell): void {
+    this.cells.set(key(r, c), cell)
+    if (r > this.maxRow) this.maxRow = r
+    if (c > this.maxCol) this.maxCol = c
+    if (cell.f !== undefined) this.formulaTotal++
+  }
+
   cloneCell(cell: Cell | undefined): Cell | undefined {
     if (!cell) return undefined
     return { v: cell.v, f: cell.f, s: cell.s }

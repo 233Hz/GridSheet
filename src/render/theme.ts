@@ -10,6 +10,7 @@ export interface GridTheme {
   border: string
   selectionFill: string
   selectionBorder: string
+  findCellBg: string
   activeBorder: string
   handle: string
   handleBorder: string
@@ -40,6 +41,7 @@ export function readGridTheme(): GridTheme {
     border: cssVar('--border', '#e5e5e5'),
     selectionFill: cssVar('--selection-fill', 'rgba(17, 17, 17, 0.06)'),
     selectionBorder: cssVar('--selection-border', '#111111'),
+    findCellBg: cssVar('--find-cell-bg', 'rgba(17, 17, 17, 0.16)'),
     activeBorder: cssVar('--active-border', '#111111'),
     handle: cssVar('--handle', '#111111'),
     handleBorder: cssVar('--handle-border', '#ffffff'),

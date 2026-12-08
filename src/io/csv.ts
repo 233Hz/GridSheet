@@ -39,7 +39,7 @@ export function importCSV(text: string, sheetName = 'CSV 导入'): Workbook {
       if (!parsed.cell) continue
       const cell = { ...parsed.cell }
       if (parsed.style) cell.s = workbook.styles.intern(parsed.style)
-      sheet.setRaw(r, c, cell)
+      sheet.loadCell(r, c, cell)
     }
   }
   return workbook

@@ -95,7 +95,7 @@ export function ContextMenu() {
       />
       <Item
         icon={<GitCompare size={14} />}
-        label="区域对比（需选两块区域）"
+        label="区域对比（两块区域或跨表对比）"
         onClick={run(() => store.compareSelections())}
       />
     </div>
