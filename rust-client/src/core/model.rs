@@ -607,30 +607,31 @@ impl EditorModel {
         };
         let area = range.cell_count();
         let mut drafts: Vec<(u32, u32, Option<Cell>, CellStyle)> = Vec::new();
-        let mut collect = |r: u32, c: u32, cell: Option<&Cell>| {
-            let Some(patch) = patch_for(r, c) else {
-                return;
+        {
+            let mut collect = |r: u32, c: u32, cell: Option<&Cell>| {
+                let Some(patch) = patch_for(r, c) else {
+                    return;
+                };
+                let base = self.workbook.styles.get(cell.and_then(|cell| cell.s));
+                let next = merge_style_value(Some(base), &patch);
+                drafts.push((r, c, cell.cloned(), next));
             };
-            let base = self.workbook.styles.get(cell.and_then(|cell| cell.s));
-            let next = merge_style_value(Some(base), &patch);
-            drafts.push((r, c, cell.cloned(), next));
-        };
-        if area <= 30_000 {
-            for r in range.r1..=range.r2 {
-                for c in range.c1..=range.c2 {
-                    collect(r, c, sheet.get(r, c));
+            if area <= 30_000 {
+                for r in range.r1..=range.r2 {
+                    for c in range.c1..=range.c2 {
+                        collect(r, c, sheet.get(r, c));
+                    }
                 }
+            } else {
+                let clip = Range::new(
+                    range.r1,
+                    range.c1,
+                    range.r2.min(used.max_row),
+                    range.c2.min(used.max_col),
+                );
+                sheet.for_each_in_range(clip, |r, c, cell| collect(r, c, Some(cell)));
             }
-        } else {
-            let clip = Range::new(
-                range.r1,
-                range.c1,
-                range.r2.min(used.max_row),
-                range.c2.min(used.max_col),
-            );
-            sheet.for_each_in_range(clip, |r, c, cell| collect(r, c, Some(cell)));
         }
-        drop(collect);
         if drafts.is_empty()
             && let Some(patch) = patch_for(range.r1, range.c1)
         {

@@ -12,7 +12,7 @@ use crate::core::benchmark::create_benchmark_workbook;
 use crate::core::clipboard::{capture_range, parse_delimited, range_to_html, range_to_tsv};
 use crate::core::fill::copy_cell_for_fill;
 use crate::core::format::parse_input;
-use crate::core::model::{ClipboardData, EditorModel};
+use crate::core::model::{ClipboardData, EditorModel, SelectionStats};
 use crate::core::sample::create_sample_workbook;
 use crate::core::types::{
     Cell, CellStyle, CellValue, HAlign, LinkSide, MAX_COLS, MAX_ROWS, NumberFormatId, Pos, Range,
@@ -159,6 +159,13 @@ pub struct GridSheetApp {
     loading_label: Option<String>,
     link_draft: Option<LinkSide>,
     link_history: Vec<(String, Selection)>,
+    /// 状态栏统计缓存：(文档版本, 选区, 结果)。拖动时沿用旧值，避免逐帧扫描选区。
+    stats_cache: Option<(u64, Range, SelectionStats)>,
+    /// 「清空本地存档」的确认弹窗。
+    confirm_clear_archive: bool,
+    /// UI 自查用：`GRIDSHEET_SCREENSHOT=<路径>` 启动时，等布局稳定后把窗口存成 PNG。
+    screenshot_path: Option<std::path::PathBuf>,
+    screenshot_countdown: Option<u32>,
 }
 
 impl GridSheetApp {
@@ -182,7 +189,7 @@ impl GridSheetApp {
         }
         let last_saved_revision = model.doc_revision;
         let name_box = cell_label(0, 0);
-        Self {
+        let mut app = Self {
             model,
             grid: GridState::default(),
             theme,
@@ -212,7 +219,23 @@ impl GridSheetApp {
             loading_label: None,
             link_draft: None,
             link_history: Vec::new(),
+            stats_cache: None,
+            confirm_clear_archive: false,
+            screenshot_path: std::env::var_os("GRIDSHEET_SCREENSHOT").map(std::path::PathBuf::from),
+            screenshot_countdown: None,
+        };
+        if app.screenshot_path.is_some() {
+            app.screenshot_countdown = Some(45);
+            // 截图模式可选打开一个弹窗，便于自查对话框样式：GRIDSHEET_SCREENSHOT_DIALOG=find
+            match std::env::var("GRIDSHEET_SCREENSHOT_DIALOG").ok().as_deref() {
+                Some("find") => app.find.open = true,
+                Some("delete") => {
+                    app.confirm_delete_sheet = Some(app.model.active_sheet_id.clone());
+                }
+                _ => {}
+            }
         }
+        app
     }
 
     fn notify(&mut self, text: impl Into<String>) {
@@ -1257,25 +1280,24 @@ impl GridSheetApp {
             let consume_tab = tab;
             ui.input_mut(|i| {
                 i.events.retain(|event| {
-                    !(consume_enter
-                        && matches!(
-                            event,
-                            egui::Event::Key {
-                                key: Key::Enter,
-                                pressed: true,
-                                modifiers,
-                                ..
-                            } if !modifiers.alt
-                        ))
-                        && !(consume_tab
-                            && matches!(
-                                event,
-                                egui::Event::Key {
-                                    key: Key::Tab,
-                                    pressed: true,
-                                    ..
-                                }
-                            ))
+                    let is_enter = matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.alt
+                    );
+                    let is_tab = matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Tab,
+                            pressed: true,
+                            ..
+                        }
+                    );
+                    !(consume_enter && is_enter || consume_tab && is_tab)
                 });
             });
         }
@@ -1283,6 +1305,27 @@ impl GridSheetApp {
         let mut commit = false;
         let mut move_dir = None;
         let changed;
+        // 编辑框沿用单元格字号、水平/垂直对齐，避免进入编辑时文字跳到左上角。
+        let editor_style = self
+            .editing
+            .as_ref()
+            .map(|edit| {
+                self.model
+                    .style_of(self.model.sheet(), edit.pos.r, edit.pos.c)
+                    .clone()
+            })
+            .unwrap_or_default();
+        let editor_font = crate::render::grid::grid_font(&editor_style, self.grid.zoom);
+        let editor_h_align = match editor_style.h_align.unwrap_or(HAlign::Left) {
+            HAlign::Left => Align::Min,
+            HAlign::Center => Align::Center,
+            HAlign::Right => Align::Max,
+        };
+        let editor_v_align = match editor_style.v_align.unwrap_or(VAlign::Middle) {
+            VAlign::Top => Align::Min,
+            VAlign::Middle => Align::Center,
+            VAlign::Bottom => Align::Max,
+        };
         {
             let edit = self.editing.as_mut().expect("editing");
             let focus_cell = edit.focus == EditFocus::Cell;
@@ -1295,8 +1338,10 @@ impl GridSheetApp {
                 TextEdit::multiline(&mut edit.text)
                     .id(egui::Id::new("grid-cell-editor"))
                     .frame(egui::Frame::NONE)
-                    .margin(Margin::symmetric(4, 2))
-                    .font(FontId::new(13.0, FontFamily::Proportional))
+                    .margin(Margin::symmetric(6, 3))
+                    .font(editor_font)
+                    .horizontal_align(editor_h_align)
+                    .vertical_align(editor_v_align)
                     .desired_rows(1),
             );
             if edit.request_focus && focus_cell {
@@ -1529,21 +1574,69 @@ impl GridSheetApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("查找与替换")
+        let theme = self.theme;
+        let count_text = if self.find.matches.is_empty() {
+            "无结果".to_owned()
+        } else {
+            format!("{} / {}", self.find.index + 1, self.find.matches.len())
+        };
+        egui::Window::new("find-dialog")
             .id(egui::Id::new("find-dialog"))
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
-            .default_pos(egui::pos2(120.0, 96.0))
+            .frame(dialog_frame(&theme))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-34.0, 96.0))
             .show(ctx, |ui| {
-                ui.set_min_width(390.0);
+                ui.set_width(390.0);
+                // 标题行（对齐 Web .find-head）
                 ui.horizontal(|ui| {
-                    ui.label("查找");
-                    let response = ui.add(
-                        TextEdit::singleline(&mut self.find.query)
-                            .id(egui::Id::new("find-query"))
-                            .desired_width(260.0),
-                    );
+                    ui.label(RichText::new("查找与替换").size(13.0).color(theme.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(egui_phosphor::regular::X)
+                                        .size(12.0)
+                                        .color(theme.header_text),
+                                )
+                                .frame(false)
+                                .min_size(Vec2::splat(22.0)),
+                            )
+                            .on_hover_text("关闭")
+                            .clicked()
+                        {
+                            open = false;
+                        }
+                        ui.label(
+                            RichText::new(count_text)
+                                .size(11.0)
+                                .color(theme.header_text),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                // 查找输入框（通栏 + 1px 边框）
+                let mut query_response = None;
+                egui::Frame::NONE
+                    .fill(input_bg(&theme))
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        query_response = Some(
+                            ui.add(
+                                TextEdit::singleline(&mut self.find.query)
+                                    .id(egui::Id::new("find-query"))
+                                    .hint_text("查找内容")
+                                    .frame(egui::Frame::NONE)
+                                    .margin(Margin::ZERO)
+                                    .desired_width(f32::INFINITY),
+                            ),
+                        );
+                    });
+                if let Some(response) = query_response {
                     if self.find.focus_query {
                         response.request_focus();
                         self.find.focus_query = false;
@@ -1554,15 +1647,25 @@ impl GridSheetApp {
                     if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         self.find_next(1);
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("替换");
-                    ui.add(
-                        TextEdit::singleline(&mut self.find.replace)
-                            .id(egui::Id::new("find-replace"))
-                            .desired_width(260.0),
-                    );
-                });
+                }
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(input_bg(&theme))
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            TextEdit::singleline(&mut self.find.replace)
+                                .id(egui::Id::new("find-replace"))
+                                .hint_text("替换为")
+                                .frame(egui::Frame::NONE)
+                                .margin(Margin::ZERO)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let mut changed = false;
                     changed |= ui
@@ -1574,15 +1677,6 @@ impl GridSheetApp {
                     if changed {
                         self.recompute_find();
                     }
-                    ui.label(
-                        RichText::new(if self.find.matches.is_empty() {
-                            "无结果".to_owned()
-                        } else {
-                            format!("{} / {}", self.find.index + 1, self.find.matches.len())
-                        })
-                        .size(11.0)
-                        .color(self.theme.header_text),
-                    );
                 });
                 ui.horizontal(|ui| {
                     if ui
@@ -2208,6 +2302,41 @@ impl GridSheetApp {
     }
 
     fn show_sheet_dialogs(&mut self, ctx: &egui::Context) {
+        // 清空本地存档确认（对齐 Web「再次点击确认」的二次确认）
+        if self.confirm_clear_archive {
+            let mut open = true;
+            egui::Window::new("清空本地存档")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.set_min_width(280.0);
+                    ui.label(
+                        RichText::new(
+                            "将删除本地自动存档文件，当前文档仍保留在内存中。此操作不可撤销。",
+                        )
+                        .size(12.0)
+                        .color(self.theme.text),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            self.confirm_clear_archive = false;
+                        }
+                        if ui.button("清空存档").clicked() {
+                            match autosave::clear() {
+                                Ok(()) => self.notify("本地存档已清理"),
+                                Err(err) => self.notify(format!("清理失败：{err}")),
+                            }
+                            self.confirm_clear_archive = false;
+                        }
+                    });
+                });
+            if !open {
+                self.confirm_clear_archive = false;
+            }
+        }
         if let Some((id, mut name)) = self.rename_sheet.take() {
             let mut open = true;
             let mut accept = false;
@@ -2245,15 +2374,53 @@ impl GridSheetApp {
         if let Some(id) = self.confirm_delete_sheet.clone() {
             let mut open = true;
             let mut confirm = false;
-            egui::Window::new("删除工作表")
+            let theme = self.theme;
+            egui::Window::new("delete-sheet")
+                .id(egui::Id::new("delete-sheet-dialog"))
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
+                .frame(dialog_frame(&theme))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label("确定删除当前工作表？此操作不可撤销。");
-                    if ui.button("删除").clicked() {
-                        confirm = true;
-                    }
+                    ui.set_width(300.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("删除工作表").size(13.0).color(theme.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(egui_phosphor::regular::X)
+                                            .size(12.0)
+                                            .color(theme.header_text),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::splat(22.0)),
+                                )
+                                .on_hover_text("关闭")
+                                .clicked()
+                            {
+                                open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("确定删除当前工作表？此操作不可撤销。")
+                            .size(12.0)
+                            .color(theme.text),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(primary_button(&theme, "删除")).clicked() {
+                                confirm = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                open = false;
+                            }
+                        });
+                    });
                 });
             if confirm {
                 if self.model.remove_sheet(&id) {
@@ -2405,13 +2572,66 @@ impl GridSheetApp {
         } else {
             Color32::from_rgb(0x66, 0x66, 0x66)
         };
+        let muted_2 = if self.theme.dark {
+            Color32::from_rgb(0x80, 0x80, 0x80)
+        } else {
+            Color32::from_rgb(0x99, 0x99, 0x99)
+        };
         ui.horizontal_centered(|ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new("▦").size(22.0).color(self.theme.text));
-            ui.label(RichText::new("GridSheet").size(15.0).color(self.theme.text));
-            ui.label(RichText::new("格子").size(13.0).color(muted));
-            ui.add_space(12.0);
-            ui.menu_button("文件", |ui| {
+            // 品牌：方块标记「格」+ 主标题「格子」+ 副标题 GRIDSHEET（对齐 Web 顶栏）
+            let mark_text = if self.theme.dark {
+                Color32::from_rgb(0x11, 0x11, 0x11)
+            } else {
+                Color32::from_rgb(0xfa, 0xfa, 0xfa)
+            };
+            // 品牌标记：固定 32×32 深色方块 + 居中的「格」（对齐 Web .brand-mark）
+            let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(mark_rect, CornerRadius::same(2), self.theme.text);
+            let mark_galley = ui.painter().layout_no_wrap(
+                "格".to_owned(),
+                FontId::new(15.0, FontFamily::Proportional),
+                mark_text,
+            );
+            let mark_pos = mark_rect.center() - mark_galley.size() / 2.0;
+            ui.painter().galley(mark_pos, mark_galley, mark_text);
+            ui.add_space(8.0);
+            // 两行标题手工排版：整体在 32px 高度内垂直居中，避免 vertical 顶部起排导致偏上
+            let title = ui.painter().layout_no_wrap(
+                "格子".to_owned(),
+                FontId::new(15.0, FontFamily::Proportional),
+                self.theme.text,
+            );
+            let sub = ui.painter().layout_no_wrap(
+                "GRIDSHEET".to_owned(),
+                FontId::new(9.5, FontFamily::Proportional),
+                muted_2,
+            );
+            let gap = 2.0;
+            let block_w = title.size().x.max(sub.size().x);
+            let block_h = title.size().y + gap + sub.size().y;
+            let (brand_rect, _) =
+                ui.allocate_exact_size(Vec2::new(block_w, 32.0), egui::Sense::hover());
+            let top = brand_rect.center().y - block_h / 2.0;
+            ui.painter().galley(
+                egui::pos2(brand_rect.left(), top),
+                title.clone(),
+                self.theme.text,
+            );
+            ui.painter().galley(
+                egui::pos2(brand_rect.left(), top + title.size().y + gap),
+                sub,
+                muted_2,
+            );
+            ui.add_space(16.0);
+            let file_label = RichText::new(format!(
+                "{} 文件 {}",
+                egui_phosphor::regular::FILE,
+                egui_phosphor::regular::CARET_DOWN
+            ))
+            .size(12.5);
+            ui.menu_button(file_label, |ui| {
                 if ui.button("新建空白工作簿").clicked() {
                     self.new_blank();
                     ui.close();
@@ -2499,21 +2719,35 @@ impl GridSheetApp {
                         }
                     }
                 }
-            });
-            ui.menu_button("视图", |ui| {
-                if ui.button("放大").clicked() {
-                    self.grid.zoom = clamp(self.grid.zoom + 0.1, 0.5, 2.0);
+                ui.separator();
+                if ui.button("立即保存到本地").clicked() {
+                    self.save_now();
                     ui.close();
                 }
-                if ui.button("缩小").clicked() {
-                    self.grid.zoom = clamp(self.grid.zoom - 0.1, 0.5, 2.0);
-                    ui.close();
-                }
-                if ui.button("恢复 100%").clicked() {
-                    self.grid.zoom = 1.0;
+                if ui.button("清空本地存档").clicked() {
+                    self.confirm_clear_archive = true;
                     ui.close();
                 }
             });
+            ui.add_space(12.0);
+            let sheet_name = self.model.sheet().name.clone();
+            let active = self.model.selection.active;
+            egui::Frame::NONE
+                .fill(if self.theme.dark {
+                    Color32::from_rgb(0x1a, 0x1a, 0x1a)
+                } else {
+                    Color32::from_rgb(0xff, 0xff, 0xff)
+                })
+                .stroke(Stroke::new(1.0, self.theme.border))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{sheet_name}: {}", cell_label(active.r, active.c)))
+                            .size(11.5)
+                            .color(muted),
+                    );
+                });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let icon = if self.theme.dark {
                     egui_phosphor::regular::SUN
@@ -2532,13 +2766,56 @@ impl GridSheetApp {
                     };
                     configure_style(ui.ctx(), &self.theme);
                 }
-                ui.label(
-                    RichText::new(format!("{}%", (self.grid.zoom * 100.0).round() as i32))
-                        .size(11.0)
-                        .color(muted),
-                );
+                let (dot, label) = self.save_pill(muted_2);
+                panel_pill(ui, &self.theme, dot, label, muted);
             });
         });
+    }
+
+    /// UI 自查：`GRIDSHEET_SCREENSHOT=<png 路径>` 启动后等 45 帧（字体与布局稳定）截一张图。
+    fn maybe_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(remaining) = self.screenshot_countdown else {
+            return;
+        };
+        if remaining > 0 {
+            self.screenshot_countdown = Some(remaining - 1);
+            ctx.request_repaint();
+            return;
+        }
+        self.screenshot_countdown = None;
+        let Some(path) = self.screenshot_path.clone() else {
+            return;
+        };
+        ctx.request_screenshot(move |image| {
+            // 截图模式是给 UI 自查用的：存盘后直接退出，行为可预期。
+            match save_screenshot_png(&path, &image) {
+                Ok(()) => {
+                    eprintln!("截图已保存：{}", path.display());
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("截图保存失败：{err}");
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
+
+    /// 顶栏保存状态：返回圆点颜色与文案（对齐 Web 顶栏 save-pill）。
+    fn save_pill(&self, muted_2: Color32) -> (Color32, &'static str) {
+        let large_doc =
+            !self.model.autosave_suspended && self.model.total_cells() > AUTOSAVE_CELL_LIMIT;
+        if self.model.autosave_suspended {
+            (muted_2, "压测模式：不自动保存")
+        } else if large_doc {
+            (muted_2, "大文件：自动保存已暂停")
+        } else if self.save_error.is_some() {
+            (self.theme.text, "保存失败")
+        } else if self.model.doc_revision != self.last_saved_revision {
+            (muted_2, "本地自动保存")
+        } else {
+            (self.theme.text, "已自动保存")
+        }
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
@@ -2554,6 +2831,8 @@ impl GridSheetApp {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
+                    // Web 工具栏组内间距 2–4px，比 egui 默认 6px 更紧凑
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if icon_button(
                         ui,
                         egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE,
@@ -2572,7 +2851,51 @@ impl GridSheetApp {
                     ) {
                         self.model.redo();
                     }
-                    ui.separator();
+                    tb_divider(ui, &self.theme);
+                    // 数字格式 / 字号（对齐 Web 工具栏第一组）
+                    let current_fmt = style.num_fmt.unwrap_or(NumberFormatId::General);
+                    egui::ComboBox::from_id_salt("number-format")
+                        .width(92.0)
+                        .selected_text(
+                            NUMBER_FORMATS
+                                .iter()
+                                .find(|(fmt, _)| *fmt == current_fmt)
+                                .map(|(_, label)| *label)
+                                .unwrap_or("常规"),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (fmt, label) in NUMBER_FORMATS {
+                                if ui.selectable_label(current_fmt == *fmt, *label).clicked() {
+                                    self.set_style(
+                                        StylePatch {
+                                            num_fmt: Some(*fmt),
+                                            ..Default::default()
+                                        },
+                                        "设置数字格式",
+                                    );
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("font-size")
+                        .width(58.0)
+                        .selected_text(format!("{}", style.font_size()))
+                        .show_ui(ui, |ui| {
+                            for size in [10, 11, 12, 13, 14, 16, 18, 20, 24, 28, 32, 36] {
+                                if ui
+                                    .selectable_label(style.font_size() == size, size.to_string())
+                                    .clicked()
+                                {
+                                    self.set_style(
+                                        StylePatch {
+                                            font_size: Some(size),
+                                            ..Default::default()
+                                        },
+                                        "设置字号",
+                                    );
+                                }
+                            }
+                        });
+                    tb_divider(ui, &self.theme);
                     if icon_button(
                         ui,
                         egui_phosphor::regular::TEXT_BOLDER,
@@ -2609,7 +2932,146 @@ impl GridSheetApp {
                     ) {
                         self.toggle_inline(false, false, false, true);
                     }
-                    ui.separator();
+                    tb_divider(ui, &self.theme);
+                    // 文字颜色 / 填充颜色（对齐 Web：紧跟在粗斜下删之后）
+                    let text_color = style
+                        .color
+                        .as_deref()
+                        .and_then(parse_hex_color)
+                        .unwrap_or(self.theme.text);
+                    let text_resp = ui
+                        .menu_button(
+                            RichText::new(egui_phosphor::regular::TEXT_T)
+                                .size(15.0)
+                                .color(text_color),
+                            |ui| {
+                                ui.set_min_width(164.0);
+                                ui.label(
+                                    RichText::new("文字颜色")
+                                        .size(11.0)
+                                        .color(self.theme.header_text),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, hex) in TEXT_COLORS {
+                                        let color = parse_hex_color(hex).unwrap_or(self.theme.text);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("■").size(18.0).color(color),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(*label)
+                                            .clicked()
+                                        {
+                                            self.set_style(
+                                                StylePatch {
+                                                    color: Some((*hex).to_owned()),
+                                                    ..Default::default()
+                                                },
+                                                "文字颜色",
+                                            );
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                if ui.button("自动").clicked() {
+                                    self.set_style(
+                                        StylePatch {
+                                            color: Some(String::new()),
+                                            ..Default::default()
+                                        },
+                                        "清除文字颜色",
+                                    );
+                                    ui.close();
+                                }
+                            },
+                        )
+                        .response;
+                    color_bar(ui, text_resp.rect, text_color, false);
+                    let fill_hex = style.bg.as_deref().and_then(parse_hex_color);
+                    let fill_color = fill_hex.unwrap_or(self.theme.text);
+                    let fill_resp = ui
+                        .menu_button(
+                            RichText::new(egui_phosphor::regular::PAINT_BUCKET)
+                                .size(15.0)
+                                .color(fill_color),
+                            |ui| {
+                                ui.set_min_width(164.0);
+                                ui.label(
+                                    RichText::new("填充颜色")
+                                        .size(11.0)
+                                        .color(self.theme.header_text),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, hex) in FILL_COLORS {
+                                        let color =
+                                            parse_hex_color(hex).unwrap_or(self.theme.background);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("■").size(18.0).color(color),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(*label)
+                                            .clicked()
+                                        {
+                                            self.set_style(
+                                                StylePatch {
+                                                    bg: Some((*hex).to_owned()),
+                                                    ..Default::default()
+                                                },
+                                                "填充颜色",
+                                            );
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                if ui.button("无填充").clicked() {
+                                    self.set_style(
+                                        StylePatch {
+                                            bg: Some(String::new()),
+                                            ..Default::default()
+                                        },
+                                        "清除填充",
+                                    );
+                                    ui.close();
+                                }
+                            },
+                        )
+                        .response;
+                    color_bar(ui, fill_resp.rect, fill_color, fill_hex.is_none());
+                    tb_divider(ui, &self.theme);
+                    ui.menu_button(
+                        RichText::new(format!("{} 边框", egui_phosphor::regular::SQUARE))
+                            .size(12.0),
+                        |ui| {
+                            ui.set_min_width(152.0);
+                            for (label, mode) in [
+                                ("全部边框", "all"),
+                                ("外边框", "outer"),
+                                ("无边框", "none"),
+                                ("上边框", "top"),
+                                ("下边框", "bottom"),
+                                ("左边框", "left"),
+                                ("右边框", "right"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    let sheet_id = self.model.active_sheet_id.clone();
+                                    let range = self.model.primary_range();
+                                    let color = if self.theme.dark {
+                                        "#b3b3b3"
+                                    } else {
+                                        "#666666"
+                                    };
+                                    self.model.apply_borders(&sheet_id, range, mode, color);
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    // 水平对齐（对齐 Web：属于边框 / 对齐 / 换行组）
                     let align = style.h_align.unwrap_or(HAlign::Left);
                     if icon_button(
                         ui,
@@ -2656,196 +3118,28 @@ impl GridSheetApp {
                             "右对齐",
                         );
                     }
-                    ui.separator();
-                    let current_fmt = style.num_fmt.unwrap_or(NumberFormatId::General);
-                    egui::ComboBox::from_id_salt("number-format")
-                        .width(92.0)
-                        .selected_text(
-                            NUMBER_FORMATS
-                                .iter()
-                                .find(|(fmt, _)| *fmt == current_fmt)
-                                .map(|(_, label)| *label)
-                                .unwrap_or("常规"),
-                        )
-                        .show_ui(ui, |ui| {
-                            for (fmt, label) in NUMBER_FORMATS {
-                                if ui.selectable_label(current_fmt == *fmt, *label).clicked() {
-                                    self.set_style(
-                                        StylePatch {
-                                            num_fmt: Some(*fmt),
-                                            ..Default::default()
-                                        },
-                                        "设置数字格式",
-                                    );
-                                }
-                            }
-                        });
-                    ui.separator();
-                    egui::ComboBox::from_id_salt("font-size")
-                        .width(58.0)
-                        .selected_text(format!("{}", style.font_size()))
-                        .show_ui(ui, |ui| {
-                            for size in [10, 11, 12, 13, 14, 16, 18, 20, 24, 28, 32, 36] {
-                                if ui
-                                    .selectable_label(style.font_size() == size, size.to_string())
-                                    .clicked()
-                                {
-                                    self.set_style(
-                                        StylePatch {
-                                            font_size: Some(size),
-                                            ..Default::default()
-                                        },
-                                        "设置字号",
-                                    );
-                                }
-                            }
-                        });
-                    ui.menu_button(
-                        RichText::new("A").color(
-                            style
-                                .color
-                                .as_deref()
-                                .and_then(parse_hex_color)
-                                .unwrap_or(self.theme.text),
-                        ),
-                        |ui| {
-                            ui.set_min_width(164.0);
-                            ui.label(
-                                RichText::new("文字颜色")
-                                    .size(11.0)
-                                    .color(self.theme.header_text),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                for (label, hex) in TEXT_COLORS {
-                                    let color = parse_hex_color(hex).unwrap_or(self.theme.text);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("■").size(18.0).color(color),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text(*label)
-                                        .clicked()
-                                    {
-                                        self.set_style(
-                                            StylePatch {
-                                                color: Some((*hex).to_owned()),
-                                                ..Default::default()
-                                            },
-                                            "文字颜色",
-                                        );
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            if ui.button("自动").clicked() {
-                                self.set_style(
-                                    StylePatch {
-                                        color: Some(String::new()),
-                                        ..Default::default()
-                                    },
-                                    "清除文字颜色",
-                                );
-                                ui.close();
-                            }
-                        },
-                    );
-                    ui.menu_button(
-                        RichText::new("▨").color(
-                            style
-                                .bg
-                                .as_deref()
-                                .and_then(parse_hex_color)
-                                .unwrap_or(self.theme.text),
-                        ),
-                        |ui| {
-                            ui.set_min_width(164.0);
-                            ui.label(
-                                RichText::new("填充颜色")
-                                    .size(11.0)
-                                    .color(self.theme.header_text),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                for (label, hex) in FILL_COLORS {
-                                    let color =
-                                        parse_hex_color(hex).unwrap_or(self.theme.background);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("■").size(18.0).color(color),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text(*label)
-                                        .clicked()
-                                    {
-                                        self.set_style(
-                                            StylePatch {
-                                                bg: Some((*hex).to_owned()),
-                                                ..Default::default()
-                                            },
-                                            "填充颜色",
-                                        );
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            if ui.button("无填充").clicked() {
-                                self.set_style(
-                                    StylePatch {
-                                        bg: Some(String::new()),
-                                        ..Default::default()
-                                    },
-                                    "清除填充",
-                                );
-                                ui.close();
-                            }
-                        },
-                    );
-                    ui.menu_button("边框", |ui| {
-                        ui.set_min_width(152.0);
-                        for (label, mode) in [
-                            ("全部边框", "all"),
-                            ("外边框", "outer"),
-                            ("无边框", "none"),
-                            ("上边框", "top"),
-                            ("下边框", "bottom"),
-                            ("左边框", "left"),
-                            ("右边框", "right"),
-                        ] {
-                            if ui.button(label).clicked() {
-                                let sheet_id = self.model.active_sheet_id.clone();
-                                let range = self.model.primary_range();
-                                let color = if self.theme.dark {
-                                    "#b3b3b3"
-                                } else {
-                                    "#666666"
-                                };
-                                self.model.apply_borders(&sheet_id, range, mode, color);
-                                ui.close();
-                            }
-                        }
-                    });
                     let v_align = style.v_align.unwrap_or(VAlign::Middle);
-                    ui.menu_button("⤒", |ui| {
-                        for (label, value) in [
-                            ("顶端对齐", VAlign::Top),
-                            ("垂直居中", VAlign::Middle),
-                            ("底端对齐", VAlign::Bottom),
-                        ] {
-                            if ui.selectable_label(v_align == value, label).clicked() {
-                                self.set_style(
-                                    StylePatch {
-                                        v_align: Some(value),
-                                        ..Default::default()
-                                    },
-                                    "垂直对齐",
-                                );
-                                ui.close();
+                    ui.menu_button(
+                        RichText::new(egui_phosphor::regular::ARROWS_VERTICAL).size(14.0),
+                        |ui| {
+                            for (label, value) in [
+                                ("顶端对齐", VAlign::Top),
+                                ("垂直居中", VAlign::Middle),
+                                ("底端对齐", VAlign::Bottom),
+                            ] {
+                                if ui.selectable_label(v_align == value, label).clicked() {
+                                    self.set_style(
+                                        StylePatch {
+                                            v_align: Some(value),
+                                            ..Default::default()
+                                        },
+                                        "垂直对齐",
+                                    );
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                     if icon_button(
                         ui,
                         egui_phosphor::regular::TEXT_ALIGN_JUSTIFY,
@@ -2865,37 +3159,97 @@ impl GridSheetApp {
                             },
                         );
                     }
-                    ui.separator();
-                    if icon_button(
-                        ui,
-                        egui_phosphor::regular::SELECTION_PLUS,
-                        "合并单元格",
-                        false,
-                        true,
-                    ) {
-                        self.merge_cells();
-                    }
-                    ui.menu_button(egui_phosphor::regular::SNOWFLAKE, |ui| {
-                        ui.set_min_width(176.0);
-                        if ui.button("冻结至当前单元格").clicked() {
-                            self.model.set_freeze(active.r, active.c);
-                            self.notify(format!("已冻结到 {}", cell_label(active.r, active.c)));
-                            ui.close();
-                        }
-                        if ui.button("冻结首行").clicked() {
-                            self.model.set_freeze(1, 0);
-                            ui.close();
-                        }
-                        if ui.button("冻结首列").clicked() {
-                            self.model.set_freeze(0, 1);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("取消冻结").clicked() {
-                            self.model.set_freeze(0, 0);
-                            ui.close();
-                        }
-                    });
+                    tb_divider(ui, &self.theme);
+                    // 合并 / 插入 / 删除（对齐 Web：图标 + 文字的三个下拉）
+                    ui.menu_button(
+                        RichText::new(format!("{} 合并", egui_phosphor::regular::SELECTION_PLUS))
+                            .size(12.0),
+                        |ui| {
+                            ui.set_min_width(160.0);
+                            if ui.button("合并单元格").clicked() {
+                                self.merge_cells();
+                                ui.close();
+                            }
+                            if ui.button("取消合并").clicked() {
+                                self.unmerge_cells();
+                                ui.close();
+                            }
+                        },
+                    )
+                    .response
+                    .on_hover_text("合并单元格");
+                    ui.menu_button(
+                        RichText::new(format!("{} 插入", egui_phosphor::regular::ROWS)).size(12.0),
+                        |ui| {
+                            ui.set_min_width(180.0);
+                            if ui.button("在上方插入行").clicked() {
+                                let r = self.model.selection.active.r;
+                                self.model.insert_rows(r, 1);
+                                ui.close();
+                            }
+                            if ui.button("在下方插入行").clicked() {
+                                let r = self.model.selection.active.r + 1;
+                                self.model.insert_rows(r, 1);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("在左侧插入列").clicked() {
+                                let c = self.model.selection.active.c;
+                                self.model.insert_cols(c, 1);
+                                ui.close();
+                            }
+                            if ui.button("在右侧插入列").clicked() {
+                                let c = self.model.selection.active.c + 1;
+                                self.model.insert_cols(c, 1);
+                                ui.close();
+                            }
+                        },
+                    )
+                    .response
+                    .on_hover_text("插入行 / 列");
+                    ui.menu_button(
+                        RichText::new(format!("{} 删除", egui_phosphor::regular::TRASH)).size(12.0),
+                        |ui| {
+                            ui.set_min_width(160.0);
+                            if ui.button("删除选中行").clicked() {
+                                let range = self.model.primary_range();
+                                self.model.delete_rows(range.r1, range.r2 - range.r1 + 1);
+                                ui.close();
+                            }
+                            if ui.button("删除选中列").clicked() {
+                                let range = self.model.primary_range();
+                                self.model.delete_cols(range.c1, range.c2 - range.c1 + 1);
+                                ui.close();
+                            }
+                        },
+                    )
+                    .response
+                    .on_hover_text("删除行 / 列");
+                    ui.menu_button(
+                        RichText::new(format!("{} 冻结", egui_phosphor::regular::SNOWFLAKE))
+                            .size(12.0),
+                        |ui| {
+                            ui.set_min_width(176.0);
+                            if ui.button("冻结至当前单元格").clicked() {
+                                self.model.set_freeze(active.r, active.c);
+                                self.notify(format!("已冻结到 {}", cell_label(active.r, active.c)));
+                                ui.close();
+                            }
+                            if ui.button("冻结首行").clicked() {
+                                self.model.set_freeze(1, 0);
+                                ui.close();
+                            }
+                            if ui.button("冻结首列").clicked() {
+                                self.model.set_freeze(0, 1);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("取消冻结").clicked() {
+                                self.model.set_freeze(0, 0);
+                                ui.close();
+                            }
+                        },
+                    );
                     if icon_button(
                         ui,
                         egui_phosphor::regular::SORT_ASCENDING,
@@ -2934,60 +3288,63 @@ impl GridSheetApp {
                     ) {
                         self.compare_selections();
                     }
-                    ui.menu_button("关联", |ui| {
-                        ui.set_min_width(220.0);
-                        if ui.button("用当前选区设置关联源").clicked() {
-                            self.begin_link();
-                            ui.close();
-                        }
-                        if self.link_draft.is_some() {
-                            if ui.button("建立关联").clicked() {
-                                self.confirm_link();
+                    ui.menu_button(
+                        RichText::new(format!("{} 关联", egui_phosphor::regular::LINK)).size(12.0),
+                        |ui| {
+                            ui.set_min_width(220.0);
+                            if ui.button("用当前选区设置关联源").clicked() {
+                                self.begin_link();
                                 ui.close();
                             }
-                            if ui.button("取消关联").clicked() {
-                                self.link_draft = None;
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        let links = self.model.workbook.links.clone();
-                        let sheet_names: std::collections::HashMap<String, String> = self
-                            .model
-                            .workbook
-                            .sheets
-                            .iter()
-                            .map(|sheet| (sheet.id.clone(), sheet.name.clone()))
-                            .collect();
-                        if links.is_empty() {
-                            ui.label(RichText::new("暂无关联").size(11.0));
-                        }
-                        for link in links {
-                            let sheet_name = |id: &str| {
-                                sheet_names
-                                    .get(id)
-                                    .cloned()
-                                    .unwrap_or_else(|| "?".to_owned())
-                            };
-                            let label = format!(
-                                "{} {}:{} ↔ {} {}:{}",
-                                sheet_name(&link.a.sheet_id),
-                                cell_label(0, link.a.col),
-                                link.a.r1 + 1,
-                                sheet_name(&link.b.sheet_id),
-                                cell_label(0, link.b.col),
-                                link.b.r1 + 1
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(label).size(11.0));
-                                if ui.small_button("删除").clicked() {
-                                    self.model.remove_link(&link.id);
+                            if self.link_draft.is_some() {
+                                if ui.button("建立关联").clicked() {
+                                    self.confirm_link();
                                     ui.close();
                                 }
-                            });
-                        }
-                    });
-                    ui.separator();
+                                if ui.button("取消关联").clicked() {
+                                    self.link_draft = None;
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            let links = self.model.workbook.links.clone();
+                            let sheet_names: std::collections::HashMap<String, String> = self
+                                .model
+                                .workbook
+                                .sheets
+                                .iter()
+                                .map(|sheet| (sheet.id.clone(), sheet.name.clone()))
+                                .collect();
+                            if links.is_empty() {
+                                ui.label(RichText::new("暂无关联").size(11.0));
+                            }
+                            for link in links {
+                                let sheet_name = |id: &str| {
+                                    sheet_names
+                                        .get(id)
+                                        .cloned()
+                                        .unwrap_or_else(|| "?".to_owned())
+                                };
+                                let label = format!(
+                                    "{} {}:{} ↔ {} {}:{}",
+                                    sheet_name(&link.a.sheet_id),
+                                    cell_label(0, link.a.col),
+                                    link.a.r1 + 1,
+                                    sheet_name(&link.b.sheet_id),
+                                    cell_label(0, link.b.col),
+                                    link.b.r1 + 1
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).size(11.0));
+                                    if ui.small_button("删除").clicked() {
+                                        self.model.remove_link(&link.id);
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                    tb_divider(ui, &self.theme);
                     if icon_button(
                         ui,
                         egui_phosphor::regular::MAGNIFYING_GLASS,
@@ -3039,20 +3396,22 @@ impl GridSheetApp {
         let mut name_entered = false;
         let mut commit_formula = false;
         let mut switch_to_formula = false;
+        let mut insert_formula = false;
 
         ui.horizontal_centered(|ui| {
             egui::Frame::NONE
                 .fill(bg)
                 .stroke(Stroke::new(1.0, self.theme.border))
-                .inner_margin(Margin::symmetric(4, 2))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(6, 3))
                 .show(ui, |ui| {
-                    ui.set_width(86.0);
-                    let response = ui.add(
+                    let response = ui.add_sized(
+                        Vec2::new(104.0, 20.0),
                         TextEdit::singleline(&mut name)
                             .id(egui::Id::new("name-box"))
                             .frame(egui::Frame::NONE)
-                            .margin(Margin::symmetric(4, 1))
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                            .margin(Margin::ZERO)
+                            .font(FontId::new(12.0, FontFamily::Proportional)),
                     );
                     if response.lost_focus() && enter {
                         name_entered = true;
@@ -3061,20 +3420,30 @@ impl GridSheetApp {
                         self.name_box = name.clone();
                     }
                 });
-            ui.label(RichText::new("fx").size(12.0).color(self.theme.header_text));
-            egui::Frame::NONE
-                .fill(bg)
-                .stroke(Stroke::new(1.0, self.theme.border))
-                .inner_margin(Margin::symmetric(6, 1))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let response = ui.add(
-                        TextEdit::singleline(&mut text)
-                            .id(egui::Id::new("formula-bar-editor"))
-                            .frame(egui::Frame::NONE)
-                            .margin(Margin::symmetric(2, 1))
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
-                    );
+            // fx 按钮：点击插入公式（对齐 Web 的可点击 fx）
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("fx").size(13.0).color(self.theme.header_text))
+                        .frame(false)
+                        .min_size(Vec2::new(24.0, 24.0)),
+                )
+                .on_hover_text("插入公式")
+                .clicked()
+            {
+                insert_formula = true;
+            }
+            ui.add(egui::Separator::default().spacing(6.0).vertical());
+            let response = ui.add_sized(
+                Vec2::new(ui.available_width(), 22.0),
+                TextEdit::singleline(&mut text)
+                    .id(egui::Id::new("formula-bar-editor"))
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::ZERO)
+                    .hint_text("输入内容，或以 = 开头使用公式，例如 =SUM(A1:A10)")
+                    .font(FontId::new(13.0, FontFamily::Proportional)),
+            );
+            {
+                {
                     if response.gained_focus() {
                         switch_to_formula = true;
                     }
@@ -3095,8 +3464,34 @@ impl GridSheetApp {
                             edit.focused = true;
                         }
                     }
-                });
+                }
+            }
+            // 右侧提示文字（对齐 Web 的 formula-hint）
+            let hint = if self.formula_suggest.is_some() {
+                "↑↓ 选择 · Enter 插入 · Esc 关闭"
+            } else if self.editing.is_some() {
+                "Enter 确认 · Esc 取消"
+            } else {
+                "支持 =SUM(A1:A10) 等 Excel 公式"
+            };
+            ui.label(RichText::new(hint).size(11.0).color(if self.theme.dark {
+                Color32::from_rgb(0x80, 0x80, 0x80)
+            } else {
+                Color32::from_rgb(0x99, 0x99, 0x99)
+            }));
         });
+
+        if insert_formula {
+            if let Some(edit) = &mut self.editing {
+                edit.text.push('=');
+                edit.focus = EditFocus::FormulaBar;
+                edit.request_focus = true;
+            } else {
+                let mut value = self.model.input_of(self.model.sheet(), active.r, active.c);
+                value.push('=');
+                self.start_edit_with_focus(active, Some(value), EditFocus::FormulaBar);
+            }
+        }
 
         if name_entered {
             self.commit_edit(None);
@@ -3152,44 +3547,163 @@ impl GridSheetApp {
             .iter()
             .map(|sheet| (sheet.id.clone(), sheet.name.clone(), sheet.color.clone()))
             .collect();
+        let sheet_count = sheets.len();
         let active_id = self.model.active_sheet_id.clone();
         let mut tab_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let muted = if self.theme.dark {
+            Color32::from_rgb(0xb3, 0xb3, 0xb3)
+        } else {
+            Color32::from_rgb(0x66, 0x66, 0x66)
+        };
+        // 页签颜色循环（对齐 Web 的 TAB_COLORS）
+        const TAB_COLORS: [&str; 6] = [
+            "#111111", "#444444", "#666666", "#999999", "#cccccc", "#e5e5e5",
+        ];
         ui.horizontal_centered(|ui| {
             egui::ScrollArea::horizontal()
                 .id_salt("sheet-tabs")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         for (index, (id, name, color)) in sheets.into_iter().enumerate() {
                             let selected = id == active_id;
                             let text_color = if selected {
-                                if self.theme.dark {
-                                    Color32::from_rgb(0x11, 0x11, 0x11)
-                                } else {
-                                    Color32::from_rgb(0xfa, 0xfa, 0xfa)
-                                }
+                                self.theme.header_active_text
                             } else {
-                                color
-                                    .as_deref()
-                                    .and_then(parse_hex_color)
-                                    .unwrap_or(self.theme.text)
+                                muted
                             };
-                            let text = RichText::new(name.clone()).color(text_color);
-                            let response = ui.selectable_label(selected, text);
-                            let drag = ui.interact(
-                                response.rect,
-                                egui::Id::new(("sheet-tab-drag", index)),
-                                egui::Sense::drag(),
+                            let swatch_color = color
+                                .as_deref()
+                                .and_then(parse_hex_color)
+                                .unwrap_or_else(|| {
+                                    parse_hex_color(TAB_COLORS[index % TAB_COLORS.len()])
+                                        .unwrap_or(muted)
+                                });
+                            // 颜色小方块：点击循环切换（对齐 Web 的 tab-color）
+                            let (swatch_rect, swatch_resp) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                swatch_rect,
+                                CornerRadius::same(2),
+                                swatch_color,
                             );
-                            if drag.drag_started() {
-                                self.tab_drag = Some(index);
+                            if swatch_resp.on_hover_text("工作表颜色").clicked() {
+                                let next = TAB_COLORS[(index + 1) % TAB_COLORS.len()];
+                                self.model.set_sheet_color(&id, Some(next.to_owned()));
                             }
-                            tab_rects.push((index, response.rect));
-                            if response.clicked() && self.tab_drag.is_none() {
+                            // 整体自绘：色点 + 名称 + 关闭按钮在同一个 rect 内，
+                            // 这样选中背景才能把色点一起包住（Web 行为），未选中时 hover 才显示背景。
+                            let name_galley = ui.painter().layout_no_wrap(
+                                name.clone(),
+                                FontId::new(12.0, FontFamily::Proportional),
+                                text_color,
+                            );
+                            let pad_x = 9.0;
+                            let dot_size = 8.0;
+                            let dot_gap = 7.0;
+                            let close_slot = if sheet_count > 1 { 16.0 } else { 0.0 };
+                            let width = pad_x
+                                + dot_size
+                                + dot_gap
+                                + name_galley.size().x
+                                + close_slot
+                                + pad_x;
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(width, 28.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let hovered = response.hovered();
+                            if selected || hovered {
+                                let fill = if selected {
+                                    self.theme.header_active_bg
+                                } else if self.theme.dark {
+                                    Color32::from_rgb(0x22, 0x22, 0x22)
+                                } else {
+                                    Color32::from_rgb(0xf5, 0xf5, 0xf5)
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
+                            }
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(2),
+                                    Stroke::new(1.0, self.theme.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let dot_rect = egui::Rect::from_min_size(
+                                egui::pos2(rect.left() + pad_x, rect.center().y - dot_size / 2.0),
+                                Vec2::splat(dot_size),
+                            );
+                            ui.painter()
+                                .rect_filled(dot_rect, CornerRadius::same(2), swatch_color);
+                            ui.painter().galley(
+                                egui::pos2(
+                                    dot_rect.right() + dot_gap,
+                                    rect.center().y - name_galley.size().y / 2.0,
+                                ),
+                                name_galley,
+                                text_color,
+                            );
+                            // 色点：点击循环切换颜色，独立命中，不触发切换工作表
+                            let dot_resp = ui
+                                .interact(
+                                    dot_rect,
+                                    egui::Id::new(("sheet-tab-dot", index)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_text("工作表颜色");
+                            let mut color_clicked = false;
+                            if dot_resp.clicked() {
+                                color_clicked = true;
+                                let next = TAB_COLORS[(index + 1) % TAB_COLORS.len()];
+                                self.model.set_sheet_color(&id, Some(next.to_owned()));
+                            }
+                            // 关闭按钮：hover 或选中时才画（对齐 Web 的 .tab-close）
+                            let mut close_clicked = false;
+                            if sheet_count > 1 && (hovered || selected) {
+                                let x_rect = egui::Rect::from_min_size(
+                                    egui::pos2(rect.right() - pad_x - 12.0, rect.center().y - 7.0),
+                                    Vec2::splat(14.0),
+                                );
+                                let close_resp = ui
+                                    .interact(
+                                        x_rect,
+                                        egui::Id::new(("sheet-tab-close", index)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_text("删除工作表");
+                                let glyph_color = if close_resp.hovered() {
+                                    self.theme.text
+                                } else {
+                                    muted
+                                };
+                                ui.painter().text(
+                                    x_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    egui_phosphor::regular::X,
+                                    FontId::new(11.0, FontFamily::Proportional),
+                                    glyph_color,
+                                );
+                                if close_resp.clicked() {
+                                    close_clicked = true;
+                                    self.confirm_delete_sheet = Some(id.clone());
+                                }
+                            }
+                            tab_rects.push((index, rect));
+                            if response.clicked()
+                                && !color_clicked
+                                && !close_clicked
+                                && self.tab_drag.is_none()
+                            {
                                 self.commit_edit(None);
                                 self.model.set_active_sheet(&id);
                             }
                             if response.double_clicked() {
                                 self.rename_sheet = Some((id.clone(), name.clone()));
+                            }
+                            if response.drag_started() {
+                                self.tab_drag = Some(index);
                             }
                             response.context_menu(|ui| {
                                 if ui.button("重命名工作表").clicked() {
@@ -3217,7 +3731,15 @@ impl GridSheetApp {
                                 }
                             });
                         }
-                        if ui.button("+").on_hover_text("新增工作表").clicked() {
+                        let add = ui.add(
+                            egui::Button::new(RichText::new("+").size(14.0).color(muted))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, self.theme.border))
+                                .corner_radius(CornerRadius::same(2))
+                                .min_size(Vec2::new(24.0, 24.0))
+                                .frame(true),
+                        );
+                        if add.on_hover_text("新增工作表").clicked() {
                             self.model.add_sheet();
                         }
                     });
@@ -3270,48 +3792,159 @@ impl GridSheetApp {
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
-        let stats = self.model.selection_stats();
         let active = self.model.selection.active;
         let range = self.model.primary_range();
-        let large_doc =
-            !self.model.autosave_suspended && self.model.total_cells() > AUTOSAVE_CELL_LIMIT;
-        let save_text = if self.model.autosave_suspended {
-            "压测模式：不自动保存".to_owned()
-        } else if large_doc {
-            "大文件：自动保存已暂停（Ctrl+S 手动保存）".to_owned()
-        } else if self.save_error.is_some() {
-            "保存失败（将自动重试）".to_owned()
-        } else if self.model.doc_revision != self.last_saved_revision {
-            "已修改".to_owned()
+        let doc_revision = self.model.doc_revision;
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        // 选区统计要扫描整个区域，拖动时逐帧重算会明显掉帧：
+        // 文档与选区都没变就直接复用缓存；拖动中即使选区在变，也先沿用旧数值，松手后再刷新。
+        let stats = match self.stats_cache {
+            Some((rev, cached_range, cached)) if rev == doc_revision && cached_range == range => {
+                cached
+            }
+            _ if pointer_down => self.stats_cache.map_or_else(
+                || {
+                    let stats = self.model.selection_stats();
+                    self.stats_cache = Some((doc_revision, range, stats));
+                    stats
+                },
+                |(_, _, cached)| cached,
+            ),
+            _ => {
+                let stats = self.model.selection_stats();
+                self.stats_cache = Some((doc_revision, range, stats));
+                stats
+            }
+        };
+        // 保存状态已移到顶栏 pill；状态栏只保留选区与统计（对齐 Web 的 StatusBar）。
+        let muted = self.theme.header_text;
+        let muted_2 = if self.theme.dark {
+            Color32::from_rgb(0x80, 0x80, 0x80)
         } else {
-            "已保存".to_owned()
+            Color32::from_rgb(0x99, 0x99, 0x99)
+        };
+        let stats_text = if stats.numeric > 0 {
+            if stats.numeric > 1 {
+                format!(
+                    "求和 {}    平均值 {}    数值个数 {}    最小 {} · 最大 {}",
+                    format_stat(stats.sum),
+                    format_stat(stats.average),
+                    stats.numeric,
+                    format_stat(stats.min),
+                    format_stat(stats.max)
+                )
+            } else {
+                format!(
+                    "求和 {}    平均值 {}    数值个数 {}",
+                    format_stat(stats.sum),
+                    format_stat(stats.average),
+                    stats.numeric
+                )
+            }
+        } else if stats.filled > 0 {
+            format!("非空单元格 {}", stats.filled)
+        } else {
+            "就绪".to_owned()
         };
         ui.horizontal_centered(|ui| {
             ui.label(
-                RichText::new(format!(
-                    "{} · {} 个单元格 · 求和 {:.2} · 平均 {:.2} · 计数 {} · 最大 {:.2} · 最小 {:.2}",
-                    range.label(),
-                    stats.cells,
-                    stats.sum,
-                    stats.average,
-                    stats.numeric,
-                    if stats.numeric > 0 { stats.max } else { 0.0 },
-                    if stats.numeric > 0 { stats.min } else { 0.0 }
-                ))
-                .size(11.0)
-                .color(self.theme.header_text),
+                RichText::new(cell_label(active.r, active.c))
+                    .size(11.5)
+                    .color(self.theme.text),
             );
+            if range.r1 != range.r2 || range.c1 != range.c2 {
+                ui.label(RichText::new(range.label()).size(11.5).color(muted_2));
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(stats_text).size(11.5).color(muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(save_text)
-                        .size(11.0)
-                        .color(self.theme.header_text),
+                // 缩放控件：− 100% +（对齐 Web 状态栏）
+                // 缩放控件自绘：父级是 right_to_left 布局，用绝对坐标画才能保证「− 100% +」顺序
+                let (zoom_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(88.0, 24.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    zoom_rect,
+                    CornerRadius::same(2),
+                    if self.theme.dark {
+                        Color32::from_rgb(0x1a, 0x1a, 0x1a)
+                    } else {
+                        Color32::from_rgb(0xff, 0xff, 0xff)
+                    },
                 );
-                ui.label(
-                    RichText::new(format!("{}:{}", cell_label(active.r, active.c), ""))
-                        .size(11.0)
-                        .color(self.theme.header_text),
+                ui.painter().rect_stroke(
+                    zoom_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, self.theme.border),
+                    egui::StrokeKind::Inside,
                 );
+                let minus_rect = egui::Rect::from_min_size(
+                    zoom_rect.min + Vec2::new(2.0, 2.0),
+                    Vec2::new(22.0, 20.0),
+                );
+                let plus_rect = egui::Rect::from_min_size(
+                    egui::pos2(zoom_rect.right() - 24.0, zoom_rect.top() + 2.0),
+                    Vec2::new(22.0, 20.0),
+                );
+                let label_rect =
+                    egui::Rect::from_min_max(minus_rect.right_top(), plus_rect.left_bottom());
+                let minus_resp = ui.interact(
+                    minus_rect,
+                    egui::Id::new("zoom-minus"),
+                    egui::Sense::click(),
+                );
+                let plus_resp =
+                    ui.interact(plus_rect, egui::Id::new("zoom-plus"), egui::Sense::click());
+                let label_resp = ui.interact(
+                    label_rect,
+                    egui::Id::new("zoom-reset"),
+                    egui::Sense::click(),
+                );
+                let hovered_rect = if minus_resp.hovered() {
+                    Some(minus_rect)
+                } else if plus_resp.hovered() {
+                    Some(plus_rect)
+                } else if label_resp.hovered() {
+                    Some(label_rect)
+                } else {
+                    None
+                };
+                if let Some(hovered_rect) = hovered_rect {
+                    ui.painter().rect_filled(
+                        hovered_rect,
+                        CornerRadius::same(2),
+                        ui.visuals().widgets.hovered.bg_fill,
+                    );
+                }
+                ui.painter().text(
+                    minus_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "−",
+                    FontId::new(13.0, FontFamily::Proportional),
+                    self.theme.text,
+                );
+                ui.painter().text(
+                    plus_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    FontId::new(13.0, FontFamily::Proportional),
+                    self.theme.text,
+                );
+                ui.painter().text(
+                    label_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{}%", (self.grid.zoom * 100.0).round() as i32),
+                    FontId::new(11.0, FontFamily::Proportional),
+                    self.theme.text,
+                );
+                if minus_resp.on_hover_text("缩小").clicked() {
+                    self.grid.zoom = clamp(self.grid.zoom - 0.1, 0.5, 2.0);
+                }
+                if plus_resp.on_hover_text("放大").clicked() {
+                    self.grid.zoom = clamp(self.grid.zoom + 0.1, 0.5, 2.0);
+                }
+                if label_resp.on_hover_text("恢复 100%").clicked() {
+                    self.grid.zoom = 1.0;
+                }
             });
         });
     }
@@ -3325,13 +3958,19 @@ impl eframe::App for GridSheetApp {
         );
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.model.autosave_suspended && self.model.doc_revision != self.last_saved_revision {
             let _ = autosave::save(&self.model);
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.screenshot_countdown == Some(45) {
+            // 截图模式下把窗口撑大一点，方便审视布局细节。
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1400.0, 900.0)));
+        }
+        self.maybe_screenshot(ui.ctx());
         self.handle_keyboard(ui.ctx());
         self.execute_pending_load();
         self.handle_dropped_files(ui.ctx());
@@ -3347,11 +3986,11 @@ impl eframe::App for GridSheetApp {
         };
 
         egui::Panel::top("header")
-            .exact_size(56.0)
+            .exact_size(60.0)
             .frame(
                 egui::Frame::NONE
                     .fill(panel_bg)
-                    .inner_margin(Margin::symmetric(12, 0)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.header(ui));
         egui::Panel::top("toolbar")
@@ -3359,7 +3998,7 @@ impl eframe::App for GridSheetApp {
             .frame(
                 egui::Frame::NONE
                     .fill(soft_bg)
-                    .inner_margin(Margin::symmetric(12, 0)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::top("formula")
@@ -3367,15 +4006,15 @@ impl eframe::App for GridSheetApp {
             .frame(
                 egui::Frame::NONE
                     .fill(panel_bg)
-                    .inner_margin(Margin::symmetric(12, 0)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.formula_bar(ui));
         egui::Panel::bottom("status")
-            .exact_size(31.0)
+            .exact_size(34.0)
             .frame(
                 egui::Frame::NONE
                     .fill(soft_bg)
-                    .inner_margin(Margin::symmetric(12, 0)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.status_bar(ui));
         if self.link_draft.is_some() {
@@ -3384,16 +4023,16 @@ impl eframe::App for GridSheetApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(soft_bg)
-                        .inner_margin(Margin::symmetric(12, 0)),
+                        .inner_margin(Margin::symmetric(16, 0)),
                 )
                 .show(ui, |ui| self.relation_bar(ui));
         }
         egui::Panel::bottom("tabs")
-            .exact_size(34.0)
+            .exact_size(42.0)
             .frame(
                 egui::Frame::NONE
                     .fill(panel_bg)
-                    .inner_margin(Margin::symmetric(12, 0)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| self.sheet_tabs(ui));
         egui::CentralPanel::default()
@@ -3503,12 +4142,176 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+/// 把 efraem 截到的 ColorImage 写成 PNG（UI 自查用，不参与业务逻辑）。
+fn save_screenshot_png(path: &std::path::Path, image: &egui::ColorImage) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let [width, height] = image.size();
+    let file = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let mut data = Vec::with_capacity(width * height * 4);
+    for pixel in image.pixels() {
+        data.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b(), pixel.a()]);
+    }
+    writer.write_image_data(&data)?;
+    Ok(())
+}
+
+/// 状态栏数字格式（对齐 Web 的 Intl.NumberFormat：千分位、最多 4 位小数、极端值科学计数）。
+fn format_stat(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".to_owned();
+    }
+    let abs = value.abs();
+    if abs != 0.0 && !(1.0e-4..1.0e12).contains(&abs) {
+        return format!("{value:.3e}");
+    }
+    let mut text = format!("{value:.4}");
+    if text.contains('.') {
+        text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+    }
+    let (sign, rest) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text.as_str()),
+    };
+    let (int_part, frac) = match rest.split_once('.') {
+        Some((int_part, frac)) => (int_part, Some(frac)),
+        None => (rest, None),
+    };
+    let digits = int_part.chars().count();
+    let mut grouped = String::new();
+    for (index, ch) in int_part.chars().enumerate() {
+        if index > 0 && (digits - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let mut out = format!("{sign}{grouped}");
+    if let Some(frac) = frac {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
+}
+
+/// Web 风格主按钮：深底浅字（对应 .btn.primary）。
+fn primary_button(theme: &GridTheme, text: &str) -> egui::Button<'static> {
+    let fg = if theme.dark {
+        Color32::from_rgb(0x11, 0x11, 0x11)
+    } else {
+        Color32::from_rgb(0xfa, 0xfa, 0xfa)
+    };
+    egui::Button::new(RichText::new(text.to_owned()).size(12.0).color(fg))
+        .fill(theme.text)
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::new(56.0, 26.0))
+}
+
+/// 弹窗外框：白底 + 1px 边框 + 无阴影（对齐 Web 的 .find-dialog / .menu-panel）。
+fn dialog_frame(theme: &GridTheme) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(if theme.dark {
+            Color32::from_rgb(0x1a, 0x1a, 0x1a)
+        } else {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        })
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(14, 12))
+}
+
+/// 输入框底色（对应 Web 的 --panel-bg-soft）。
+fn input_bg(theme: &GridTheme) -> Color32 {
+    if theme.dark {
+        Color32::from_rgb(0x22, 0x22, 0x22)
+    } else {
+        Color32::from_rgb(0xf5, 0xf5, 0xf5)
+    }
+}
+
+/// 顶栏 pill：圆点 + 文案（对齐 Web 的 save-pill / privacy-badge 视觉）。
+fn panel_pill(ui: &mut Ui, theme: &GridTheme, dot: Color32, text: &str, text_color: Color32) {
+    egui::Frame::NONE
+        .fill(if theme.dark {
+            Color32::from_rgb(0x1a, 0x1a, 0x1a)
+        } else {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        })
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.0, dot);
+                ui.label(RichText::new(text).size(11.5).color(text_color));
+            });
+        });
+}
+
+/// 工具栏颜色按钮底部的 3px 色条（对齐 Web 的 .color-bar）。
+fn color_bar(ui: &Ui, rect: egui::Rect, color: Color32, empty: bool) {
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 6.0, rect.bottom() - 4.0),
+        Vec2::new((rect.width() - 12.0).max(4.0), 3.0),
+    );
+    if empty {
+        ui.painter().rect_stroke(
+            bar,
+            CornerRadius::same(2),
+            Stroke::new(1.0, color),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_filled(bar, CornerRadius::same(2), color);
+    }
+}
+
+/// 工具栏分组分隔线：1px × 20px（对齐 Web 的 .tb-divider）。
+fn tb_divider(ui: &mut Ui, theme: &GridTheme) {
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, theme.border);
+    ui.add_space(4.0);
+}
+
+/// 工具栏图标按钮：自绘 28×28 命中区，悬停/激活时画浅灰背景，
+/// 与 Web `.tb-btn` 一致。`Button::frame(false)` 在 egui 里完全没有悬停反馈，
+/// 会让人误以为按钮点了没反应。
 fn icon_button(ui: &mut Ui, icon: &str, tooltip: &str, active: bool, enabled: bool) -> bool {
-    let text = RichText::new(icon).size(16.0);
-    let button = egui::Button::new(text).frame(false).selected(active);
-    ui.add_enabled(enabled, button)
-        .on_hover_text(tooltip)
-        .clicked()
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let hovered = enabled && response.hovered();
+    if active || hovered {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(2),
+            ui.visuals().widgets.hovered.bg_fill,
+        );
+    }
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::new(16.0, FontFamily::Proportional),
+        color,
+    );
+    let response = response.on_hover_text(tooltip);
+    enabled && response.clicked()
 }
 
 fn configure_style(ctx: &egui::Context, theme: &GridTheme) {
@@ -3556,6 +4359,14 @@ fn configure_style(ctx: &egui::Context, theme: &GridTheme) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, theme.text);
     visuals.window_corner_radius = CornerRadius::same(2);
     visuals.menu_corner_radius = CornerRadius::same(2);
+    // 弹窗与菜单统一为「1px 边框 + 无阴影」的 Web 卡片风格
+    visuals.window_stroke = Stroke::new(1.0, theme.border);
+    visuals.window_shadow = egui::epaint::Shadow::NONE;
+    visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
+    visuals.widgets.active.corner_radius = CornerRadius::same(2);
 
     let theme_kind = if theme.dark {
         egui::Theme::Dark
@@ -3566,7 +4377,34 @@ fn configure_style(ctx: &egui::Context, theme: &GridTheme) {
     style.visuals = visuals;
     style.animation_time = 0.7;
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
-    style.spacing.button_padding = Vec2::new(6.0, 3.0);
+    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.window_margin = Margin::symmetric(14, 12);
+    style.spacing.menu_margin = Margin::symmetric(5, 5);
+    style.spacing.interact_size.y = 26.0;
+    // 字号档位向 Web 靠拢（正文 12.5 / 次要 11 / 标题 15）
+    style.text_styles = [
+        (
+            egui::TextStyle::Heading,
+            FontId::new(13.5, FontFamily::Proportional),
+        ),
+        (
+            egui::TextStyle::Body,
+            FontId::new(12.5, FontFamily::Proportional),
+        ),
+        (
+            egui::TextStyle::Button,
+            FontId::new(12.5, FontFamily::Proportional),
+        ),
+        (
+            egui::TextStyle::Small,
+            FontId::new(10.5, FontFamily::Proportional),
+        ),
+        (
+            egui::TextStyle::Monospace,
+            FontId::new(12.0, FontFamily::Monospace),
+        ),
+    ]
+    .into();
     ctx.set_style_of(theme_kind, style);
 }
 

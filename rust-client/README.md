@@ -9,14 +9,21 @@ GridSheet 的原生 Rust 桌面客户端（egui + formualizer + umya-spreadsheet
 
 ```bash
 cd rust-client
-cargo run
+cargo run              # 开发运行（debug）
+cargo run --release    # 日常使用建议用 release：内存约 115 MB，debug 会高出一倍以上
 ```
+
+渲染后端使用 OpenGL（eframe/glow）：相比 wgpu/DX12 少一层 GPU 抽象，实测常驻内存
+从 313 MB 降到 115 MB。若某些驱动在 OpenGL 下表现异常，可在 `Cargo.toml` 加回
+`wgpu` feature，并把 `src/lib.rs` 的 `Renderer::Glow` 改为 `Renderer::Wgpu`。
 
 首次启动会载入示例工作簿；如果本机有自动存档，会优先恢复存档。
 
 ## 已实现
 
 - egui 原生窗口、单色主题、系统中文字体发现与 CJK 回退、主题持久化
+- 顶栏 / 工具栏 / 公式栏 / 页签栏 / 状态栏结构与 Web 版对齐（品牌标记、保存状态 pill、表名徽章、
+  工具栏分组与合并/插入/删除下拉、颜色按钮色条、可点击 fx、页签颜色与关闭按钮、状态栏缩放控件）
 - 单色网格软件图标：多尺寸 `.ico` 嵌入 exe，窗口/任务栏复用同一 128×128 图像
 - Windows 版本资源、PerMonitorV2 DPI 感知、长路径 manifest
 - 稀疏单元格存储、行高列宽轴、合并区、冻结窗格、四象限冻结、缩放

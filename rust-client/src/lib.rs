@@ -5,16 +5,11 @@ pub mod render;
 pub mod ui;
 
 pub fn run() -> eframe::Result<()> {
-    // 某些 Windows 驱动在 wgpu 的 WGL/GL 后端上会栈溢出；默认优先 DirectX 12，
-    // 若初始化失败则清除强制后端并回退到系统默认。
-    let forced_dx12 = cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none();
-    if forced_dx12 {
-        unsafe {
-            std::env::set_var("WGPU_BACKEND", "dx12");
-        }
-    }
-
-    let options = || eframe::NativeOptions {
+    // 使用 OpenGL(glow) 后端：相比 wgpu(DX12) 少一整层 GPU 抽象与命令缓冲，
+    // 常驻内存明显更低，对 2D 表格绘制也足够。若某机器驱动不兼容，
+    // 把 renderer 换回 eframe::Renderer::Wgpu 即可（Cargo features 里加回 "wgpu"）。
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([720.0, 480.0])
@@ -22,23 +17,11 @@ pub fn run() -> eframe::Result<()> {
             .with_icon(window_icon()),
         ..Default::default()
     };
-    let result = eframe::run_native(
+    eframe::run_native(
         "GridSheet · 格子",
-        options(),
+        options,
         Box::new(|cc| Ok(Box::new(app::GridSheetApp::new(cc)))),
-    );
-    if result.is_err() && forced_dx12 {
-        unsafe {
-            std::env::remove_var("WGPU_BACKEND");
-        }
-        eframe::run_native(
-            "GridSheet · 格子",
-            options(),
-            Box::new(|cc| Ok(Box::new(app::GridSheetApp::new(cc)))),
-        )
-    } else {
-        result
-    }
+    )
 }
 
 /// 运行时窗口图标：与 exe 图标使用同一份 128×128 RGBA。

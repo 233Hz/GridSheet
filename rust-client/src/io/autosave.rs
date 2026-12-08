@@ -41,6 +41,21 @@ pub fn load() -> Option<(Workbook, usize)> {
     Some((workbook_from_doc(&doc), doc.active_sheet_index))
 }
 
+/// 删除本地自动存档（"清空本地存档"入口）。
+pub fn clear() -> anyhow::Result<()> {
+    let Some(path) = autosave_path() else {
+        return Err(anyhow::anyhow!("无法定位用户数据目录"));
+    };
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    let tmp = path.with_extension("tmp");
+    if tmp.exists() {
+        fs::remove_file(tmp)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

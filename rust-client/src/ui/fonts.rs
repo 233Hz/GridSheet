@@ -45,33 +45,8 @@ pub fn install_fonts(ctx: &egui::Context) {
         fontdb::Style::Normal,
     )
     .or_else(|| regular.clone());
-    let italic = load_face(
-        &db,
-        &[
-            "Microsoft YaHei",
-            "PingFang SC",
-            "Noto Sans CJK SC",
-            "Noto Sans SC",
-            "DejaVu Sans",
-        ],
-        fontdb::Weight::NORMAL,
-        fontdb::Style::Italic,
-    )
-    .or_else(|| regular.clone());
-    let bold_italic = load_face(
-        &db,
-        &[
-            "Microsoft YaHei",
-            "PingFang SC",
-            "Noto Sans CJK SC",
-            "Noto Sans SC",
-            "DejaVu Sans",
-        ],
-        fontdb::Weight::BOLD,
-        fontdb::Style::Italic,
-    )
-    .or_else(|| bold.clone())
-    .or_else(|| regular.clone());
+    // 中文字体单份 15 MB 上下，四份一起常驻会明显抬高内存占用（实测整应用 400 MB+）。
+    // 斜体/粗斜体在下面直接复用正体与粗体的字形数据。
 
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
@@ -80,12 +55,6 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     if let Some(face) = bold {
         insert_face(&mut fonts, "grid-bold", face);
-    }
-    if let Some(face) = italic {
-        insert_face(&mut fonts, "grid-italic", face);
-    }
-    if let Some(face) = bold_italic {
-        insert_face(&mut fonts, "grid-bold-italic", face);
     }
 
     let proportional = fonts
@@ -99,18 +68,21 @@ pub fn install_fonts(ctx: &egui::Context) {
         .cloned()
         .unwrap_or_default();
 
-    for (name, fallback) in [
-        ("grid-regular", &proportional),
-        ("grid-bold", &proportional),
-        ("grid-italic", &proportional),
-        ("grid-bold-italic", &proportional),
+    // 斜体族复用正体/粗体数据，避免同一份 CJK 字体在内存里存四遍。
+    for (family_name, data_name) in [
+        ("grid-regular", "grid-regular"),
+        ("grid-bold", "grid-bold"),
+        ("grid-italic", "grid-regular"),
+        ("grid-bold-italic", "grid-bold"),
     ] {
-        if !fonts.font_data.contains_key(name) {
+        if !fonts.font_data.contains_key(data_name) {
             continue;
         }
-        let mut list = vec![name.to_owned()];
-        list.extend(fallback.iter().cloned());
-        fonts.families.insert(FontFamily::Name(name.into()), list);
+        let mut list = vec![data_name.to_owned()];
+        list.extend(proportional.iter().cloned());
+        fonts
+            .families
+            .insert(FontFamily::Name(family_name.into()), list);
     }
 
     // 让普通 UI 文本也具备中文回退。

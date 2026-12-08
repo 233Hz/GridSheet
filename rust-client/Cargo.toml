@@ -11,7 +11,14 @@ name = "gridsheet"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", features = ["persistence"] }
+# 精简 eframe features：去掉 accesskit（Windows UI 可访问性树，常驻内存可观）、
+# system_fonts / wayland / x11 / web_screen_reader 等本客户端用不到的能力。
+eframe = { version = "0.38", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "persistence",
+] }
 egui = "0.38"
 egui-phosphor = "0.15"
 arboard = "3.7"
@@ -26,6 +33,8 @@ encoding_rs = "0.8"
 anyhow = "1"
 thiserror = "2"
 fontdb = "0.24"
+# 仅用于 UI 自查：GRIDSHEET_SCREENSHOT=<路径> 启动时把窗口截成 PNG（见 app.rs）。
+png = "0.17"
 formualizer = { version = "0.17", default-features = false, features = ["workbook", "eval", "common", "parse", "system-clock"] }
 umya-spreadsheet = "3.1"
 rust_xlsxwriter = "0.105"
@@ -41,3 +50,11 @@ pretty_assertions = "1"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# 未优化的 debug 构建下 egui / wgpu 的每帧布局与细分会明显拖慢拖动、滚动，
+# 这里给依赖开优化、本 crate 轻度优化，兼顾手感与编译速度。
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

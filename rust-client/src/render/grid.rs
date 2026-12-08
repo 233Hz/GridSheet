@@ -116,6 +116,17 @@ pub enum GridHit {
     Outside,
 }
 
+/// 单元格显示文本缓存：拖动 / 滚动时文档版本不变，可直接复用上一帧的格式化结果。
+#[derive(Clone)]
+struct CachedText {
+    rev: u64,
+    text: String,
+    is_number: bool,
+}
+
+/// 缓存条目上限，超出后整体清空，避免长时间滚动后无限增长。
+const TEXT_CACHE_LIMIT: usize = 20_000;
+
 #[derive(Clone, Debug)]
 pub enum GridAction {
     None,
@@ -223,6 +234,8 @@ pub struct GridState {
     pub alt_down: bool,
     drag: Option<Drag>,
     pub last_layout: Layout,
+    text_cache: HashMap<(u32, u32), CachedText>,
+    text_cache_sheet: Option<String>,
 }
 
 impl Default for GridState {
@@ -244,6 +257,8 @@ impl Default for GridState {
             alt_down: false,
             drag: None,
             last_layout: Layout::default(),
+            text_cache: HashMap::new(),
+            text_cache_sheet: None,
         }
     }
 }
@@ -267,13 +282,20 @@ impl GridState {
         let mut action = GridAction::None;
         self.alt_down = ui.input(|i| i.modifiers.alt);
 
+        if self.text_cache_sheet.as_deref() != Some(model.active_sheet_id.as_str()) {
+            self.text_cache.clear();
+            self.text_cache_sheet = Some(model.active_sheet_id.clone());
+        }
+
         if response.hovered() && !editing {
             let (wheel, zoom_delta) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
             if (zoom_delta - 1.0).abs() > 0.001 {
                 self.zoom = clamp(self.zoom * zoom_delta, 0.5, 2.0);
             } else if wheel != Vec2::ZERO {
-                self.scroll_x += wheel.x;
-                self.scroll_y += wheel.y;
+                // egui 的滚动增量描述「内容应移动的方向」，而 scroll_x/scroll_y 是视口偏移，
+                // 两者方向相反，所以这里要减去。
+                self.scroll_x -= wheel.x;
+                self.scroll_y -= wheel.y;
             }
         }
 
@@ -306,6 +328,9 @@ impl GridState {
 
         self.draw(ui, model, theme, &layout);
         self.last_layout = layout;
+        if self.text_cache.len() > TEXT_CACHE_LIMIT {
+            self.text_cache.clear();
+        }
         action
     }
 
@@ -360,8 +385,17 @@ impl GridState {
         };
         let hit = hit_test(layout, pointer);
 
+        // 按下即响应（Excel 行为）：单击就能选中单元格 / 整行 / 整列，点滚动条立即跳转。
+        // 只靠 drag_started 的话，单击（未产生拖动）会被忽略。
+        if ui.input(|i| i.pointer.primary_pressed())
+            && response.is_pointer_button_down_on()
+            && !formula_editing
+            && !painting
+        {
+            self.begin_pointer(ui, model, layout, pointer, hit, action);
+        }
+
         if response.drag_started() {
-            self.drag = None;
             if formula_editing && let GridHit::Body(r, c) = hit {
                 let pos = model.normalize_pos(r, c);
                 self.drag = Some(Drag::FormulaPoint { anchor: pos });
@@ -374,97 +408,7 @@ impl GridState {
                 self.drag = Some(Drag::Paint);
                 return;
             }
-            if hit == GridHit::HScrollbar {
-                self.drag = Some(Drag::HScroll);
-                self.scroll_from_h(layout, pointer.x);
-                return;
-            }
-            if hit == GridHit::VScrollbar {
-                self.drag = Some(Drag::VScroll);
-                self.scroll_from_v(layout, pointer.y);
-                return;
-            }
-            if let Some(col) = filter_button_at(layout, model, pointer) {
-                *action = GridAction::FilterMenu(col, pointer);
-                return;
-            }
-            if let Some(col) = col_resize_at(layout, pointer) {
-                let initial = model.sheet().col_axis.size(col);
-                self.drag = Some(Drag::ColResize {
-                    col,
-                    start_x: pointer.x,
-                    initial,
-                    size: initial,
-                });
-                return;
-            }
-            if let Some(row) = row_resize_at(layout, pointer) {
-                let initial = model.sheet().row_axis.size(row);
-                self.drag = Some(Drag::RowResize {
-                    row,
-                    start_y: pointer.y,
-                    initial,
-                    size: initial,
-                });
-                return;
-            }
-            if let Some(handle) = self.fill_handle_rect(layout, model)
-                && handle.expand(2.0).contains(pointer)
-            {
-                let source = model.primary_range();
-                self.drag = Some(Drag::Fill {
-                    source,
-                    target: None,
-                });
-                self.fill_preview = None;
-                return;
-            }
-            match hit {
-                GridHit::Corner => model.select_all(),
-                GridHit::ColHeader(c) => {
-                    let modifiers = ui.input(|i| i.modifiers);
-                    if modifiers.shift {
-                        let anchor = model.selection.active.c;
-                        model.select_cols(anchor.min(c), anchor.max(c));
-                    } else if modifiers.command {
-                        model.select_range(Range::new(0, c, MAX_ROWS - 1, c), true);
-                    } else {
-                        model.select_cols(c, c);
-                        self.drag = Some(Drag::ColSelect { anchor: c });
-                    }
-                }
-                GridHit::RowHeader(r) => {
-                    let modifiers = ui.input(|i| i.modifiers);
-                    if modifiers.shift {
-                        let anchor = model.selection.active.r;
-                        model.select_rows(anchor.min(r), anchor.max(r));
-                    } else if modifiers.command {
-                        model.select_range(Range::new(r, 0, r, MAX_COLS - 1), true);
-                    } else {
-                        model.select_rows(r, r);
-                        self.drag = Some(Drag::RowSelect { anchor: r });
-                    }
-                }
-                GridHit::Body(r, c) => {
-                    let pos = model.normalize_pos(r, c);
-                    let modifiers = ui.input(|i| i.modifiers);
-                    if modifiers.alt
-                        && !model
-                            .lookup_links(&model.active_sheet_id, pos.r, pos.c)
-                            .is_empty()
-                    {
-                        *action = GridAction::LinkNavigate(pos);
-                    } else if modifiers.shift {
-                        model.set_selection(pos.r, pos.c, true, false);
-                    } else if modifiers.command {
-                        model.set_selection(pos.r, pos.c, false, true);
-                    } else {
-                        model.set_selection(pos.r, pos.c, false, false);
-                    }
-                    self.drag = Some(Drag::Select);
-                }
-                _ => {}
-            }
+            self.begin_pointer(ui, model, layout, pointer, hit, action);
             return;
         }
 
@@ -642,6 +586,118 @@ impl GridState {
         }
     }
 
+    /// 按下或开始拖动时的命中分发：滚动条、筛选漏斗、尺寸调整、填充柄、选区。
+    fn begin_pointer(
+        &mut self,
+        ui: &Ui,
+        model: &mut EditorModel,
+        layout: &Layout,
+        pointer: Pos2,
+        hit: GridHit,
+        action: &mut GridAction,
+    ) {
+        self.drag = None;
+        if hit == GridHit::HScrollbar {
+            self.drag = Some(Drag::HScroll);
+            self.scroll_from_h(layout, pointer.x);
+            return;
+        }
+        if hit == GridHit::VScrollbar {
+            self.drag = Some(Drag::VScroll);
+            self.scroll_from_v(layout, pointer.y);
+            return;
+        }
+        if let Some(col) = filter_button_at(layout, model, pointer) {
+            *action = GridAction::FilterMenu(col, pointer);
+            return;
+        }
+        if let Some(col) = col_resize_at(layout, pointer) {
+            let initial = model.sheet().col_axis.size(col);
+            self.drag = Some(Drag::ColResize {
+                col,
+                start_x: pointer.x,
+                initial,
+                size: initial,
+            });
+            return;
+        }
+        if let Some(row) = row_resize_at(layout, pointer) {
+            let initial = model.sheet().row_axis.size(row);
+            self.drag = Some(Drag::RowResize {
+                row,
+                start_y: pointer.y,
+                initial,
+                size: initial,
+            });
+            return;
+        }
+        if let Some(handle) = self.fill_handle_rect(layout, model)
+            && handle.expand(2.0).contains(pointer)
+        {
+            let source = model.primary_range();
+            self.drag = Some(Drag::Fill {
+                source,
+                target: None,
+            });
+            self.fill_preview = None;
+            return;
+        }
+        self.select_from_hit(ui, model, hit, action);
+    }
+
+    fn select_from_hit(
+        &mut self,
+        ui: &Ui,
+        model: &mut EditorModel,
+        hit: GridHit,
+        action: &mut GridAction,
+    ) {
+        let modifiers = ui.input(|i| i.modifiers);
+        match hit {
+            GridHit::Corner => model.select_all(),
+            GridHit::ColHeader(c) => {
+                if modifiers.shift {
+                    let anchor = model.selection.active.c;
+                    model.select_cols(anchor.min(c), anchor.max(c));
+                } else if modifiers.command {
+                    model.select_range(Range::new(0, c, MAX_ROWS - 1, c), true);
+                } else {
+                    model.select_cols(c, c);
+                    self.drag = Some(Drag::ColSelect { anchor: c });
+                }
+            }
+            GridHit::RowHeader(r) => {
+                if modifiers.shift {
+                    let anchor = model.selection.active.r;
+                    model.select_rows(anchor.min(r), anchor.max(r));
+                } else if modifiers.command {
+                    model.select_range(Range::new(r, 0, r, MAX_COLS - 1), true);
+                } else {
+                    model.select_rows(r, r);
+                    self.drag = Some(Drag::RowSelect { anchor: r });
+                }
+            }
+            GridHit::Body(r, c) => {
+                let pos = model.normalize_pos(r, c);
+                if modifiers.alt
+                    && !model
+                        .lookup_links(&model.active_sheet_id, pos.r, pos.c)
+                        .is_empty()
+                {
+                    *action = GridAction::LinkNavigate(pos);
+                } else if modifiers.shift {
+                    model.set_selection(pos.r, pos.c, true, false);
+                } else if modifiers.command {
+                    model.set_selection(pos.r, pos.c, false, true);
+                } else {
+                    model.set_selection(pos.r, pos.c, false, false);
+                }
+                self.drag = Some(Drag::Select);
+            }
+            _ => {}
+        }
+    }
+
     fn fill_handle_rect(&self, layout: &Layout, model: &EditorModel) -> Option<Rect> {
         if self.editing_cell.is_some() {
             return None;
@@ -755,7 +811,7 @@ impl GridState {
         self.scroll_y = ratio * layout.max_scroll_y;
     }
 
-    fn draw(&self, ui: &Ui, model: &EditorModel, theme: &GridTheme, layout: &Layout) {
+    fn draw(&mut self, ui: &Ui, model: &EditorModel, theme: &GridTheme, layout: &Layout) {
         let painter = ui.painter_at(layout.rect);
         painter.rect_filled(layout.rect, CornerRadius::ZERO, theme.background);
 
@@ -784,6 +840,7 @@ impl GridState {
             (&layout.rows_frozen, &layout.cols_frozen, clips[3]),
         ];
 
+        let revision = model.doc_revision;
         for (rows, cols, clip) in row_sets {
             if clip.width() > 0.0 && clip.height() > 0.0 {
                 draw_quadrant(
@@ -794,6 +851,8 @@ impl GridState {
                     theme,
                     layout,
                     self.editing_cell,
+                    &mut self.text_cache,
+                    revision,
                 );
             }
         }
@@ -1464,6 +1523,7 @@ fn auto_fit_col(model: &mut EditorModel, col: u32) {
     model.set_col_width(col, width.min(500.0), true);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_quadrant(
     painter: &Painter,
     rows: &[RowRect],
@@ -1472,6 +1532,8 @@ fn draw_quadrant(
     theme: &GridTheme,
     layout: &Layout,
     editing_cell: Option<Pos>,
+    text_cache: &mut HashMap<(u32, u32), CachedText>,
+    revision: u64,
 ) {
     let sheet = model.sheet();
     let styles = &model.workbook.styles;
@@ -1517,7 +1579,8 @@ fn draw_quadrant(
                 let skip = editing_cell == Some(Pos::new(row.r, col.c));
                 if !skip {
                     draw_cell_text(
-                        painter, model, theme, sheet, row.r, col.c, rect, cell, layout,
+                        painter, model, theme, sheet, row.r, col.c, rect, cell, layout, text_cache,
+                        revision,
                     );
                 }
                 let style = styles.get(cell.s);
@@ -1540,14 +1603,39 @@ fn draw_cell_text(
     rect: Rect,
     cell: &crate::core::types::Cell,
     layout: &Layout,
+    text_cache: &mut HashMap<(u32, u32), CachedText>,
+    revision: u64,
 ) {
-    let mut text = model.display_text(sheet, r, c);
+    // 拖动 / 滚动时文档版本不变，直接复用上一帧格式化好的文本，
+    // 省掉每帧的数值格式化与公式取值。
+    let key = (r, c);
+    let cached = text_cache
+        .get(&key)
+        .filter(|entry| entry.rev == revision)
+        .map(|entry| (entry.text.clone(), entry.is_number));
+    let (mut text, is_number) = match cached {
+        Some(pair) => pair,
+        None => {
+            let text = model.display_text(sheet, r, c);
+            let is_number = matches!(
+                model.computed_value(sheet, r, c, Some(cell)),
+                Some(CellValue::Number(_))
+            );
+            text_cache.insert(
+                key,
+                CachedText {
+                    rev: revision,
+                    text: text.clone(),
+                    is_number,
+                },
+            );
+            (text, is_number)
+        }
+    };
     if text.is_empty() {
         return;
     }
     let style = model.workbook.styles.get(cell.s);
-    let computed = model.computed_value(sheet, r, c, Some(cell));
-    let is_number = matches!(computed, Some(CellValue::Number(_)));
     let align = style
         .h_align
         .unwrap_or_else(|| default_h_align(Some(cell), is_number));
