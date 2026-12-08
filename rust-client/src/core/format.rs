@@ -101,7 +101,7 @@ fn format_date(serial: f64, with_time: bool) -> String {
     let Some(dt) = serial_to_datetime(serial) else {
         return format_general(serial);
     };
-    let mut out = format!("{}/{}/{}", dt.year(), dt.month() as u32, dt.day());
+    let mut out = format!("{}/{}/{}", dt.year(), dt.month(), dt.day());
     if with_time {
         out.push_str(&format!(" {}:{:02}", dt.hour(), dt.minute()));
     }
@@ -266,24 +266,23 @@ pub fn parse_input(text: &str) -> ParsedInput {
         }
     }
     let plain_number: String = trimmed.chars().filter(|ch| *ch != ',').collect();
-    if let Ok(value) = plain_number.parse::<f64>() {
-        if value.is_finite() {
-            return ParsedInput {
-                cell: Some(Cell::literal(value)),
-                style: None,
-            };
-        }
+    if let Ok(value) = plain_number.parse::<f64>()
+        && value.is_finite()
+    {
+        return ParsedInput {
+            cell: Some(Cell::literal(value)),
+            style: None,
+        };
     }
     if let Some(hex) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
+        && let Ok(value) = i64::from_str_radix(hex, 16)
     {
-        if let Ok(value) = i64::from_str_radix(hex, 16) {
-            return ParsedInput {
-                cell: Some(Cell::literal(value as f64)),
-                style: None,
-            };
-        }
+        return ParsedInput {
+            cell: Some(Cell::literal(value as f64)),
+            style: None,
+        };
     }
     if let Some((serial, with_time)) = parse_date_text(trimmed) {
         return ParsedInput {

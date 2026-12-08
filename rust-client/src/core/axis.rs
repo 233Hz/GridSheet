@@ -246,7 +246,7 @@ impl Axis {
         let mut lo = 0u32;
         let mut hi = self.count.saturating_sub(1);
         while lo < hi {
-            let mid = lo + (hi - lo + 1) / 2;
+            let mid = lo + (hi - lo).div_ceil(2);
             if self.offset(mid) <= px {
                 lo = mid;
             } else {

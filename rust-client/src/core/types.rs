@@ -329,13 +329,13 @@ impl CellStyle {
             self.font_size = Some(v);
         }
         if let Some(v) = &patch.font_family {
-            self.font_family = Some(v.clone());
+            self.font_family = (!v.is_empty()).then(|| v.clone());
         }
         if let Some(v) = &patch.color {
-            self.color = Some(v.clone());
+            self.color = (!v.is_empty()).then(|| v.clone());
         }
         if let Some(v) = &patch.bg {
-            self.bg = Some(v.clone());
+            self.bg = (!v.is_empty()).then(|| v.clone());
         }
         if let Some(v) = patch.h_align {
             self.h_align = Some(v);

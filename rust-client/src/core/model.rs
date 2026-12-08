@@ -1,7 +1,9 @@
 //! 编辑核心：选区、写入、格式、结构操作、排序、筛选、关联与撤销。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use crate::core::fill::{compute_fill, copy_cell_for_fill};
 use crate::core::format::{cell_input, format_number, parse_input};
 use crate::core::formula::{ComputedCell, FormulaEngine};
 use crate::core::history::History;
@@ -68,7 +70,11 @@ pub struct EditorModel {
     pub doc_revision: u64,
     pub autosave_suspended: bool,
     doc_seq: u64,
+    link_cache: LinkIndexCache,
 }
+
+type LinkIndex = HashMap<(String, u32), HashMap<String, Vec<Pos>>>;
+type LinkIndexCache = RefCell<Option<(u64, LinkIndex)>>;
 
 impl Default for EditorModel {
     fn default() -> Self {
@@ -88,7 +94,8 @@ impl EditorModel {
             .first()
             .map(|s| s.id.clone())
             .unwrap_or_default();
-        let model = Self {
+
+        Self {
             workbook,
             engine,
             history: History::new(300),
@@ -100,14 +107,23 @@ impl EditorModel {
             doc_revision: 0,
             autosave_suspended: false,
             doc_seq: 0,
-        };
-        model
+            link_cache: RefCell::new(None),
+        }
     }
 
     pub fn sheet(&self) -> &Sheet {
         self.workbook
             .sheet_by_id(&self.active_sheet_id)
             .unwrap_or(&self.workbook.sheets[0])
+    }
+
+    /// 当前工作簿的稀疏单元格总数（用于大文件保护策略）。
+    pub fn total_cells(&self) -> usize {
+        self.workbook
+            .sheets
+            .iter()
+            .map(|sheet| sheet.cells.len())
+            .sum()
     }
 
     pub fn used_bounds_for_autofit(&mut self) -> (u32, u32) {
@@ -159,7 +175,13 @@ impl EditorModel {
         } else if extend {
             self.selection.active = pos;
             let anchor = self.selection.anchor;
-            self.selection.ranges = vec![Range::normalized(anchor.r, anchor.c, pos.r, pos.c)];
+            let range = Range::normalized(anchor.r, anchor.c, pos.r, pos.c);
+            if self.selection.ranges.is_empty() {
+                self.selection.ranges = vec![range];
+            } else {
+                // 保留 Ctrl 多选的其他区域，只更新当前拖拽出来的第一块。
+                self.selection.ranges[0] = range;
+            }
         } else {
             self.selection.ranges = vec![Range::single(pos.r, pos.c)];
             self.selection.active = pos;
@@ -232,13 +254,12 @@ impl EditorModel {
             }
             if let Some(CellValue::Number(value)) =
                 self.computed_value(self.sheet(), r, c, Some(cell))
+                && value.is_finite()
             {
-                if value.is_finite() {
-                    stats.numeric += 1;
-                    stats.sum += value;
-                    min = min.min(value);
-                    max = max.max(value);
-                }
+                stats.numeric += 1;
+                stats.sum += value;
+                min = min.min(value);
+                max = max.max(value);
             }
         });
         if stats.numeric > 0 {
@@ -266,10 +287,7 @@ impl EditorModel {
         c: u32,
         cell: Option<&Cell>,
     ) -> Option<CellValue> {
-        let target = cell.or_else(|| sheet.get(r, c));
-        let Some(target) = target else {
-            return None;
-        };
+        let target = cell.or_else(|| sheet.get(r, c))?;
         if target.f.is_none() {
             return target.v.clone();
         }
@@ -332,13 +350,13 @@ impl EditorModel {
                 style_id = Some(self.workbook.styles.intern(merged));
             }
             cell.s = style_id;
-        } else if let Some(before) = &before {
-            if before.s.is_some() {
-                after = Some(Cell {
-                    s: before.s,
-                    ..Default::default()
-                });
-            }
+        } else if let Some(before) = &before
+            && before.s.is_some()
+        {
+            after = Some(Cell {
+                s: before.s,
+                ..Default::default()
+            });
         }
         if same_cell(before.as_ref(), after.as_ref()) {
             return false;
@@ -356,6 +374,78 @@ impl EditorModel {
         }];
         self.apply_edits("编辑单元格", edits, coalesce);
         true
+    }
+
+    /// 拖拽填充柄：按源区域生成序列并写入目标区域，随后选中并集。
+    pub fn auto_fill(&mut self, source: Range, target: Range) -> bool {
+        let sheet_id = self.active_sheet_id.clone();
+        let drafts = {
+            let sheet = self.sheet();
+            compute_fill(source, target, |r, c| sheet.get(r, c).cloned())
+        };
+        if drafts.is_empty() {
+            return false;
+        }
+        let drafts = drafts
+            .into_iter()
+            .filter(|draft| draft.r < MAX_ROWS && draft.c < MAX_COLS)
+            .map(|draft| CellDraft {
+                r: draft.r,
+                c: draft.c,
+                cell: draft.cell,
+            })
+            .collect();
+        self.write_cells(&sheet_id, drafts, "自动填充");
+        let union = Range::new(
+            source.r1.min(target.r1),
+            source.c1.min(target.c1),
+            source.r2.max(target.r2),
+            source.c2.max(target.c2),
+        );
+        self.select_range(union, false);
+        true
+    }
+
+    /// Ctrl+D：使用源行（区域首行）向下填充，公式相对平移。
+    pub fn fill_down(&mut self) -> bool {
+        let sheet_id = self.active_sheet_id.clone();
+        let range = self.primary_range();
+        if range.r2 <= range.r1 {
+            return false;
+        }
+        let mut drafts = Vec::new();
+        for c in range.c1..=range.c2 {
+            let source = self.sheet().get(range.r1, c).cloned();
+            for r in range.r1 + 1..=range.r2 {
+                drafts.push(CellDraft {
+                    r,
+                    c,
+                    cell: copy_cell_for_fill(source.as_ref(), (r - range.r1) as i64, 0),
+                });
+            }
+        }
+        self.write_cells(&sheet_id, drafts, "向下填充")
+    }
+
+    /// Ctrl+R：使用源列（区域首列）向右填充，公式相对平移。
+    pub fn fill_right(&mut self) -> bool {
+        let sheet_id = self.active_sheet_id.clone();
+        let range = self.primary_range();
+        if range.c2 <= range.c1 {
+            return false;
+        }
+        let mut drafts = Vec::new();
+        for r in range.r1..=range.r2 {
+            let source = self.sheet().get(r, range.c1).cloned();
+            for c in range.c1 + 1..=range.c2 {
+                drafts.push(CellDraft {
+                    r,
+                    c,
+                    cell: copy_cell_for_fill(source.as_ref(), 0, (c - range.c1) as i64),
+                });
+            }
+        }
+        self.write_cells(&sheet_id, drafts, "向右填充")
     }
 
     pub fn clear_range(&mut self, sheet_id: &str, range: Range, keep_style: bool) {
@@ -541,13 +631,13 @@ impl EditorModel {
             sheet.for_each_in_range(clip, |r, c, cell| collect(r, c, Some(cell)));
         }
         drop(collect);
-        if drafts.is_empty() {
-            if let Some(patch) = patch_for(range.r1, range.c1) {
-                let cell = sheet.get(range.r1, range.c1);
-                let base = self.workbook.styles.get(cell.and_then(|cell| cell.s));
-                let next = merge_style_value(Some(base), &patch);
-                drafts.push((range.r1, range.c1, cell.cloned(), next));
-            }
+        if drafts.is_empty()
+            && let Some(patch) = patch_for(range.r1, range.c1)
+        {
+            let cell = sheet.get(range.r1, range.c1);
+            let base = self.workbook.styles.get(cell.and_then(|cell| cell.s));
+            let next = merge_style_value(Some(base), &patch);
+            drafts.push((range.r1, range.c1, cell.cloned(), next));
         }
         let mut edits = Vec::new();
         for (r, c, before, next) in drafts {
@@ -837,7 +927,7 @@ impl EditorModel {
             return;
         };
         let mut removed = Vec::new();
-        for (k, _) in &sheet.cells {
+        for k in sheet.cells.keys() {
             let r = key_row(*k);
             let c = key_col(*k);
             if range.contains(r, c) && !(r == range.r1 && c == range.c1) {
@@ -1202,6 +1292,33 @@ impl EditorModel {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let mut cache = self.link_cache.borrow_mut();
+        let stale = cache.as_ref().is_none_or(|(seq, _)| *seq != self.doc_seq);
+        if stale {
+            let mut indexes: HashMap<(String, u32), HashMap<String, Vec<Pos>>> = HashMap::new();
+            for link in &self.workbook.links {
+                for side in [&link.a, &link.b] {
+                    let key = (side.sheet_id.clone(), side.col);
+                    if indexes.contains_key(&key) {
+                        continue;
+                    }
+                    let mut map: HashMap<String, Vec<Pos>> = HashMap::new();
+                    if let Some(sheet) = self.get_sheet(&side.sheet_id) {
+                        let end = side.r2.min(MAX_ROWS - 1);
+                        for row in side.r1..=end {
+                            let text = self.display_text(sheet, row, side.col).trim().to_owned();
+                            if text.is_empty() {
+                                continue;
+                            }
+                            map.entry(text).or_default().push(Pos::new(row, side.col));
+                        }
+                    }
+                    indexes.insert(key, map);
+                }
+            }
+            *cache = Some((self.doc_seq, indexes));
+        }
+        let indexes = &cache.as_ref().expect("link cache").1;
         for link in &self.workbook.links {
             let other = if Self::in_link_side(&link.a, sheet_id, r, c) {
                 Some(&link.b)
@@ -1213,33 +1330,20 @@ impl EditorModel {
             let Some(other) = other else {
                 continue;
             };
-            if let Some(cells) = self.link_side_index(other).get(&key) {
-                if !cells.is_empty() {
-                    out.push(LinkMatch {
-                        link_id: link.id.clone(),
-                        target_sheet_id: other.sheet_id.clone(),
-                        target_col: other.col,
-                        cells: cells.clone(),
-                    });
-                }
+            if let Some(cells) = indexes
+                .get(&(other.sheet_id.clone(), other.col))
+                .and_then(|index| index.get(&key))
+                && !cells.is_empty()
+            {
+                out.push(LinkMatch {
+                    link_id: link.id.clone(),
+                    target_sheet_id: other.sheet_id.clone(),
+                    target_col: other.col,
+                    cells: cells.clone(),
+                });
             }
         }
         out
-    }
-
-    fn link_side_index(&self, side: &crate::core::types::LinkSide) -> HashMap<String, Vec<Pos>> {
-        let mut map: HashMap<String, Vec<Pos>> = HashMap::new();
-        if let Some(sheet) = self.get_sheet(&side.sheet_id) {
-            let end = side.r2.min(MAX_ROWS - 1);
-            for r in side.r1.max(0)..=end {
-                let text = self.display_text(sheet, r, side.col).trim().to_owned();
-                if text.is_empty() {
-                    continue;
-                }
-                map.entry(text).or_default().push(Pos::new(r, side.col));
-            }
-        }
-        map
     }
 
     pub fn restore_selection(&mut self, selection: Selection) {
@@ -1254,6 +1358,9 @@ impl EditorModel {
         if !self.workbook.remove_sheet(id) {
             return false;
         }
+        self.workbook
+            .links
+            .retain(|link| link.a.sheet_id != id && link.b.sheet_id != id);
         self.engine.unregister_sheet(&sheet.name);
         if self.active_sheet_id == id {
             self.active_sheet_id = self.workbook.sheets[0].id.clone();
@@ -1323,6 +1430,25 @@ impl EditorModel {
             sheet.color = color;
             self.document_changed();
         }
+    }
+
+    /// 追加导入：复制指定工作表到当前工作簿，重名自动改名并改写公式表名。
+    pub fn append_workbook(&mut self, source: Workbook, sheet_ids: &[String]) -> Vec<String> {
+        let created = crate::core::merge::append_sheets(&mut self.workbook, &source, sheet_ids);
+        for id in &created {
+            if let Some(sheet) = self.workbook.sheet_by_id(id) {
+                self.engine.register_sheet(sheet);
+                self.engine.mark_dirty(sheet);
+            }
+        }
+        if let Some(first) = created.first() {
+            self.active_sheet_id = first.clone();
+            self.selection = Selection::default();
+        }
+        if !created.is_empty() {
+            self.document_changed();
+        }
+        created
     }
 
     pub fn reset(&mut self, workbook: Workbook, active_sheet_id: Option<&str>) {
@@ -1403,6 +1529,47 @@ fn same_cell(a: Option<&Cell>, b: Option<&Cell>) -> bool {
     }
 }
 
+/// 中文/数字自然排序：`item2` < `item10`，`2` < `10`。
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut i = 0;
+    let mut j = 0;
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let start_a = i;
+            let start_b = j;
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let da: String = a[start_a..i].iter().collect();
+            let db: String = b[start_b..j].iter().collect();
+            let ta = da.trim_start_matches('0');
+            let tb = db.trim_start_matches('0');
+            let ta = if ta.is_empty() { "0" } else { ta };
+            let tb = if tb.is_empty() { "0" } else { tb };
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            continue;
+        }
+        let ca = a[i].to_lowercase().next().unwrap_or(a[i]);
+        let cb = b[j].to_lowercase().next().unwrap_or(b[j]);
+        let ord = ca.cmp(&cb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        i += 1;
+        j += 1;
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+
 fn compare_values(a: Option<&CellValue>, b: Option<&CellValue>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let a_empty = match a {
@@ -1427,9 +1594,7 @@ fn compare_values(a: Option<&CellValue>, b: Option<&CellValue>) -> std::cmp::Ord
         }
         (Some(CellValue::Number(_)), _) => Ordering::Less,
         (_, Some(CellValue::Number(_))) => Ordering::Greater,
-        (Some(CellValue::Text(a)), Some(CellValue::Text(b))) => {
-            a.to_lowercase().cmp(&b.to_lowercase())
-        }
+        (Some(CellValue::Text(a)), Some(CellValue::Text(b))) => natural_cmp(a, b),
         (Some(CellValue::Bool(a)), Some(CellValue::Bool(b))) => a.cmp(b),
         _ => Ordering::Equal,
     }
@@ -1479,6 +1644,110 @@ mod tests {
         assert_eq!(model.display_text(model.sheet(), 1, 0), "a");
         model.delete_rows(0, 1);
         assert_eq!(model.display_text(model.sheet(), 0, 0), "a");
+    }
+
+    #[test]
+    fn fill_down_translates_formulas_and_undoes() {
+        let mut model = EditorModel::default();
+        let sheet = model.active_sheet_id.clone();
+        model.set_cell_input(&sheet, 0, 0, "1");
+        model.set_cell_input(&sheet, 0, 1, "=A1*2");
+        model.select_range(Range::new(0, 0, 2, 1), false);
+        assert!(model.fill_down());
+        assert_eq!(model.display_text(model.sheet(), 1, 0), "1");
+        assert_eq!(model.display_text(model.sheet(), 1, 1), "2");
+        assert_eq!(model.display_text(model.sheet(), 2, 1), "2");
+        model.undo();
+        assert_eq!(model.display_text(model.sheet(), 1, 1), "");
+    }
+
+    #[test]
+    fn auto_fill_number_series() {
+        let mut model = EditorModel::default();
+        let sheet = model.active_sheet_id.clone();
+        model.set_cell_input(&sheet, 0, 0, "2");
+        model.set_cell_input(&sheet, 1, 0, "4");
+        assert!(model.auto_fill(Range::new(0, 0, 1, 0), Range::new(2, 0, 3, 0)));
+        assert_eq!(model.display_text(model.sheet(), 2, 0), "6");
+        assert_eq!(model.display_text(model.sheet(), 3, 0), "8");
+        assert_eq!(model.primary_range(), Range::new(0, 0, 3, 0));
+    }
+
+    #[test]
+    fn link_lookup_tracks_edits() {
+        let mut model = EditorModel::default();
+        let first = model.active_sheet_id.clone();
+        let second = model.add_sheet();
+        let sheet_second = second.clone();
+        let sheet_first = first.clone();
+        model.set_cell_input(&sheet_first, 0, 0, "k1");
+        model.set_cell_input(&sheet_second, 0, 0, "k1");
+        model.add_link(
+            crate::core::types::LinkSide {
+                sheet_id: first.clone(),
+                col: 0,
+                r1: 0,
+                r2: 5,
+            },
+            crate::core::types::LinkSide {
+                sheet_id: second.clone(),
+                col: 0,
+                r1: 0,
+                r2: 5,
+            },
+        );
+        let hit = model.lookup_links(&first, 0, 0);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].cells, vec![Pos::new(0, 0)]);
+        model.set_cell_input(&sheet_second, 0, 0, "changed");
+        assert!(model.lookup_links(&first, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn remove_sheet_cleans_links() {
+        let mut model = EditorModel::default();
+        let first = model.active_sheet_id.clone();
+        let second = model.add_sheet();
+        let a = crate::core::types::LinkSide {
+            sheet_id: first.clone(),
+            col: 0,
+            r1: 0,
+            r2: 5,
+        };
+        let b = crate::core::types::LinkSide {
+            sheet_id: second.clone(),
+            col: 0,
+            r1: 0,
+            r2: 5,
+        };
+        model.add_link(a, b);
+        assert_eq!(model.workbook.links.len(), 1);
+        model.remove_sheet(&second);
+        assert!(model.workbook.links.is_empty());
+    }
+
+    #[test]
+    fn sort_uses_natural_numeric_order() {
+        let mut model = EditorModel::default();
+        let sheet = model.active_sheet_id.clone();
+        for (r, value) in [(0, "item10"), (1, "item2"), (2, "Item1")] {
+            model.set_cell_input(&sheet, r, 0, value);
+        }
+        model.sort_range(Range::new(0, 0, 2, 0), 0, true);
+        assert_eq!(model.display_text(model.sheet(), 0, 0), "Item1");
+        assert_eq!(model.display_text(model.sheet(), 1, 0), "item2");
+        assert_eq!(model.display_text(model.sheet(), 2, 0), "item10");
+    }
+
+    #[test]
+    fn ctrl_multi_selection_survives_drag_extend() {
+        let mut model = EditorModel::default();
+        model.select_range(Range::new(0, 0, 1, 1), false);
+        model.set_selection(3, 3, false, true);
+        model.set_selection(4, 4, true, false);
+        assert_eq!(model.selection.ranges.len(), 2);
+        assert!(model.selection.ranges[0].contains(4, 4));
+        assert_eq!(model.selection.ranges[1], Range::new(0, 0, 1, 1));
     }
 
     #[test]

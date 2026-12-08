@@ -15,22 +15,47 @@ use crate::core::model::EditorModel;
 use crate::core::sheet::Sheet;
 use crate::core::style::StyleRegistry;
 use crate::core::types::{
-    BorderSide, BorderStyle, Borders, Cell, CellStyle, CellValue, HAlign, NumberFormatId, Range,
-    VAlign, parse_range_label,
+    BorderSide, BorderStyle, Borders, Cell, CellStyle, CellValue, HAlign, MAX_COLS, MAX_ROWS,
+    NumberFormatId, Range, VAlign, parse_range_label,
 };
 use crate::core::workbook::Workbook;
+
+/// 读取 xlsx，并把第三方解析器中的 panic 转成普通错误，避免导入时闪退。
+pub fn read_xlsx_guarded(path: &Path) -> anyhow::Result<Workbook> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_xlsx(path))) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_else(|| "未知解析错误".to_owned());
+            anyhow::bail!("xlsx 解析器异常：{message}")
+        }
+    }
+}
 
 pub fn read_xlsx(path: &Path) -> anyhow::Result<Workbook> {
     let mut source = umya_spreadsheet::reader::xlsx::read(path)?;
     let mut styles = StyleRegistry::default();
     let mut sheets = Vec::new();
+    let mut total_cells = 0usize;
 
     for (index, worksheet) in source.get_sheet_collection_mut().iter_mut().enumerate() {
         let name = worksheet.get_name().to_owned();
         let mut sheet = Sheet::new(format!("s{}", index + 1), name);
 
-        let mut cells: Vec<(u32, u32, Cell)> = Vec::new();
         for cell in worksheet.get_cells() {
+            total_cells += 1;
+            if total_cells > 8_000_000 {
+                anyhow::bail!(
+                    "工作簿单元格超过 800 万，已中止导入以避免内存耗尽；请拆分文件后重试"
+                );
+            }
             let coordinate = cell.get_coordinate();
             let Some(r) = coordinate.get_row_num().checked_sub(1) else {
                 continue;
@@ -38,6 +63,9 @@ pub fn read_xlsx(path: &Path) -> anyhow::Result<Workbook> {
             let Some(c) = coordinate.get_col_num().checked_sub(1) else {
                 continue;
             };
+            if r >= MAX_ROWS || c >= MAX_COLS {
+                continue;
+            }
             let mut out = Cell::default();
             let formula = cell.get_formula();
             if !formula.is_empty() {
@@ -72,17 +100,16 @@ pub fn read_xlsx(path: &Path) -> anyhow::Result<Workbook> {
                 out.s = Some(styles.intern(style));
             }
             if !out.is_empty() {
-                cells.push((r, c, out));
+                sheet.set_raw(r, c, Some(out));
             }
-        }
-        for (r, c, cell) in cells {
-            sheet.set_raw(r, c, Some(cell));
         }
 
         let merges: Vec<Range> = worksheet
             .get_merge_cells()
             .iter()
             .filter_map(|range| parse_range_label(&range.get_range()))
+            // 防御异常文件：超大合并区会让稀疏索引展开成百万级条目。
+            .filter(|range| range.cell_count() <= 1_000_000)
             .collect();
         sheet.set_merges(merges);
 
@@ -109,23 +136,21 @@ pub fn read_xlsx(path: &Path) -> anyhow::Result<Workbook> {
             .get_sheet_views_mut()
             .get_sheet_view_list_mut()
             .first_mut()
+            && let Some(pane) = view.pane_mut()
+            && matches!(
+                pane.get_state(),
+                PaneStateValues::Frozen | PaneStateValues::FrozenSplit
+            )
         {
-            if let Some(pane) = view.pane_mut() {
-                if matches!(
-                    pane.get_state(),
-                    PaneStateValues::Frozen | PaneStateValues::FrozenSplit
-                ) {
-                    sheet.freeze_rows = pane.get_top_left_cell().get_row_num().saturating_sub(1);
-                    sheet.freeze_cols = pane.get_top_left_cell().get_col_num().saturating_sub(1);
-                }
-            }
+            sheet.freeze_rows = pane.get_top_left_cell().get_row_num().saturating_sub(1);
+            sheet.freeze_cols = pane.get_top_left_cell().get_col_num().saturating_sub(1);
         }
 
         sheets.push(sheet);
     }
 
     if sheets.is_empty() {
-        sheets.push(Sheet::new("s1", "工作表1"));
+        anyhow::bail!("工作簿中没有可导入的工作表");
     }
     Ok(Workbook::from_sheets(sheets, styles))
 }
@@ -158,12 +183,11 @@ fn cell_style_from_umya(style: &umya_spreadsheet::Style) -> CellStyle {
             out.color = Some(color);
         }
     }
-    if let Some(fill) = style.get_fill() {
-        if let Some(pattern) = fill.get_pattern_fill() {
-            if let Some(color) = pattern.get_foreground_color().and_then(color_from_umya) {
-                out.bg = Some(color);
-            }
-        }
+    if let Some(fill) = style.get_fill()
+        && let Some(pattern) = fill.get_pattern_fill()
+        && let Some(color) = pattern.get_foreground_color().and_then(color_from_umya)
+    {
+        out.bg = Some(color);
     }
     if let Some(alignment) = style.get_alignment() {
         out.h_align = match alignment.get_horizontal() {
@@ -191,11 +215,12 @@ fn cell_style_from_umya(style: &umya_spreadsheet::Style) -> CellStyle {
         }
     }
     if let Some(borders) = style.get_borders() {
-        let mut out_borders = Borders::default();
-        out_borders.top = border_from_umya(borders.get_top());
-        out_borders.right = border_from_umya(borders.get_right());
-        out_borders.bottom = border_from_umya(borders.get_bottom());
-        out_borders.left = border_from_umya(borders.get_left());
+        let out_borders = Borders {
+            top: border_from_umya(borders.get_top()),
+            right: border_from_umya(borders.get_right()),
+            bottom: border_from_umya(borders.get_bottom()),
+            left: border_from_umya(borders.get_left()),
+        };
         if out_borders.top.is_some()
             || out_borders.right.is_some()
             || out_borders.bottom.is_some()
@@ -474,5 +499,72 @@ mod tests {
         assert_eq!(restored.sheets[0].freeze_rows, 2);
         assert!(restored.sheets[0].get_merge_at(0, 0).is_some());
         assert!(restored.sheets[0].get(0, 0).is_some());
+    }
+
+    /// 手动大文件回归：`GRIDSHEET_XLSX=path cargo test --release large_xlsx -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual large xlsx import"]
+    fn large_xlsx_import_does_not_crash() {
+        let path = std::env::var("GRIDSHEET_XLSX")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("../tmp/large-import.xlsx"));
+        if !path.exists() {
+            println!("skip: {} not found", path.display());
+            return;
+        }
+        let start = std::time::Instant::now();
+        let workbook = read_xlsx_guarded(&path).expect("large xlsx should import");
+        let cells: usize = workbook.sheets.iter().map(|sheet| sheet.cells.len()).sum();
+        let model = EditorModel::new(Some(workbook));
+        let model_start = std::time::Instant::now();
+        assert!(!model.display_text(model.sheet(), 1, 0).is_empty());
+        println!(
+            "large import: {} sheets, {} cells, {:?}, model {:?}",
+            model.workbook.sheets.len(),
+            cells,
+            start.elapsed(),
+            model_start.elapsed()
+        );
+        assert!(cells > 10_000, "unexpectedly small workbook");
+    }
+
+    #[test]
+    fn xlsx_multi_sheet_and_font_style_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.xlsx");
+        let mut workbook = Workbook::new(true);
+        workbook.sheets[0].name = "第一表".to_owned();
+        workbook.add_sheet(Some("第二表"), None);
+        let mut model = EditorModel::new(Some(workbook));
+        let first = model.workbook.sheets[0].id.clone();
+        model.set_active_sheet(&first);
+        model.apply_style(
+            &first,
+            Range::single(0, 0),
+            crate::core::types::StylePatch {
+                bold: Some(true),
+                italic: Some(true),
+                underline: Some(true),
+                strike: Some(true),
+                font_size: Some(18),
+                font_family: Some("Arial".to_owned()),
+                color: Some("#112233".to_owned()),
+                bg: Some("#FFEEDD".to_owned()),
+                ..Default::default()
+            },
+            "test",
+        );
+        write_xlsx(&model, &path).unwrap();
+        let restored = read_xlsx(&path).unwrap();
+        assert_eq!(restored.sheets.len(), 2);
+        assert_eq!(restored.sheets[0].name, "第一表");
+        assert_eq!(restored.sheets[1].name, "第二表");
+        let cell = restored.sheets[0].get(0, 0).expect("styled cell");
+        let style = restored.styles.get(cell.s);
+        assert!(style.bold() && style.italic() && style.underline() && style.strike());
+        assert_eq!(style.font_size, Some(18));
+        assert_eq!(style.font_family.as_deref(), Some("Arial"));
+        assert_eq!(style.color.as_deref(), Some("#112233"));
+        assert_eq!(style.bg.as_deref(), Some("#FFEEDD"));
     }
 }

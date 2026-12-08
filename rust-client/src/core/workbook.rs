@@ -157,7 +157,7 @@ impl Workbook {
     }
 }
 
-fn sanitize_sheet_name(name: &str) -> String {
+pub(crate) fn sanitize_sheet_name(name: &str) -> String {
     let mut out = String::new();
     for ch in name.chars() {
         if matches!(ch, '[' | ']' | ':' | '*' | '?' | '/' | '\\') {

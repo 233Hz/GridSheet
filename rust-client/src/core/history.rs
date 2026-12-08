@@ -27,7 +27,6 @@ impl History {
             past: Vec::new(),
             future: Vec::new(),
             limit,
-            ..Default::default()
         }
     }
 
@@ -57,16 +56,14 @@ impl History {
     ) {
         self.future.clear();
         let now = Instant::now();
-        if let Some(key) = &coalesce_key {
-            if let Some(last) = self.past.last_mut() {
-                if last.coalesce_key.as_deref() == Some(key.as_str())
-                    && now.duration_since(last.time) < Duration::from_millis(800)
-                {
-                    last.redo = Some(redo);
-                    last.time = now;
-                    return;
-                }
-            }
+        if let Some(key) = &coalesce_key
+            && let Some(last) = self.past.last_mut()
+            && last.coalesce_key.as_deref() == Some(key.as_str())
+            && now.duration_since(last.time) < Duration::from_millis(800)
+        {
+            last.redo = Some(redo);
+            last.time = now;
+            return;
         }
         self.past.push(Command {
             label: label.into(),

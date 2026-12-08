@@ -121,6 +121,21 @@ pub enum GridAction {
     None,
     StartEdit(Pos),
     ContextMenu(Pos, Pos2),
+    /// 拖拽填充柄完成：源区域与扩展目标区域。
+    AutoFill {
+        source: Range,
+        target: Range,
+    },
+    /// 格式刷拖选完成。
+    FormatPaint(Range),
+    /// 编辑公式时点选/拖选的引用区域。
+    InsertReference(Range),
+    /// 编辑中点击其他单元格：提交并移动选区。
+    CommitAndSelect(Pos),
+    /// 点击表头筛选漏斗。
+    FilterMenu(u32, Pos2),
+    /// Alt + 点击关联字段。
+    LinkNavigate(Pos),
 }
 
 impl Default for Layout {
@@ -180,6 +195,14 @@ enum Drag {
     },
     HScroll,
     VScroll,
+    Fill {
+        source: Range,
+        target: Option<Range>,
+    },
+    Paint,
+    FormulaPoint {
+        anchor: Pos,
+    },
 }
 
 pub struct GridState {
@@ -191,6 +214,9 @@ pub struct GridState {
     resize_preview: Option<(AxisKind, u32, f32, String)>,
     pub fill_preview: Option<Range>,
     pub point_range: Option<Range>,
+    pub reference_ranges: Vec<Range>,
+    /// 点选引用后抑制一次失焦提交，让编辑会话保持。
+    pub suppress_commit: bool,
     pub editing_cell: Option<Pos>,
     pub find_cells: Vec<Pos>,
     pub diff_cells: Vec<Pos>,
@@ -210,6 +236,8 @@ impl Default for GridState {
             resize_preview: None,
             fill_preview: None,
             point_range: None,
+            reference_ranges: Vec::new(),
+            suppress_commit: false,
             editing_cell: None,
             find_cells: Vec::new(),
             diff_cells: Vec::new(),
@@ -227,6 +255,8 @@ impl GridState {
         model: &mut EditorModel,
         theme: &GridTheme,
         editing: bool,
+        formula_editing: bool,
+        painting: bool,
     ) -> GridAction {
         let available = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
@@ -251,11 +281,27 @@ impl GridState {
         self.scroll_x = layout.scroll_x;
         self.scroll_y = layout.scroll_y;
 
-        if !editing {
-            self.handle_pointer(ui, &response, model, &layout, &mut action);
+        if !editing || formula_editing {
+            self.handle_pointer(
+                ui,
+                &response,
+                model,
+                &layout,
+                &mut action,
+                editing && formula_editing,
+                painting,
+            );
             layout = build_layout(rect, model, self.scroll_x, self.scroll_y, self.zoom);
             self.scroll_x = layout.scroll_x;
             self.scroll_y = layout.scroll_y;
+        } else if response.clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+            && let GridHit::Body(r, c) = hit_test(&layout, pointer)
+        {
+            let pos = model.normalize_pos(r, c);
+            if self.editing_cell != Some(pos) {
+                action = GridAction::CommitAndSelect(pos);
+            }
         }
 
         self.draw(ui, model, theme, &layout);
@@ -267,6 +313,35 @@ impl GridState {
         self.last_layout.cell_rect(r, c)
     }
 
+    /// 将指定单元格滚动到可视区域内。
+    pub fn reveal(&mut self, model: &mut EditorModel, r: u32, c: u32) {
+        let layout = &self.last_layout;
+        if layout.body.width() <= 0.0 || layout.body.height() <= 0.0 {
+            return;
+        }
+        if let Some(rect) = layout.cell_rect(r, c) {
+            if rect.left() < layout.body.left() {
+                self.scroll_x = (self.scroll_x - (layout.body.left() - rect.left())).max(0.0);
+            } else if rect.right() > layout.body.right() {
+                self.scroll_x =
+                    (self.scroll_x + (rect.right() - layout.body.right())).min(layout.max_scroll_x);
+            }
+            if rect.top() < layout.body.top() {
+                self.scroll_y = (self.scroll_y - (layout.body.top() - rect.top())).max(0.0);
+            } else if rect.bottom() > layout.body.bottom() {
+                self.scroll_y = (self.scroll_y + (rect.bottom() - layout.body.bottom()))
+                    .min(layout.max_scroll_y);
+            }
+            return;
+        }
+        let sheet = model.sheet_mut();
+        let x = sheet.col_axis.offset(c) * self.zoom;
+        let y = sheet.row_axis.offset(r) * self.zoom;
+        self.scroll_x = x.max(0.0).min(layout.max_scroll_x);
+        self.scroll_y = y.max(0.0).min(layout.max_scroll_y);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_pointer(
         &mut self,
         ui: &mut Ui,
@@ -274,10 +349,12 @@ impl GridState {
         model: &mut EditorModel,
         layout: &Layout,
         action: &mut GridAction,
+        formula_editing: bool,
+        painting: bool,
     ) {
         let Some(pointer) = response.interact_pointer_pos() else {
             if response.hovered() {
-                self.update_hover(ui, model, layout);
+                self.update_hover(ui, model, layout, painting);
             }
             return;
         };
@@ -285,6 +362,18 @@ impl GridState {
 
         if response.drag_started() {
             self.drag = None;
+            if formula_editing && let GridHit::Body(r, c) = hit {
+                let pos = model.normalize_pos(r, c);
+                self.drag = Some(Drag::FormulaPoint { anchor: pos });
+                self.point_range = Some(Range::single(pos.r, pos.c));
+                return;
+            }
+            if painting && let GridHit::Body(r, c) = hit {
+                let pos = model.normalize_pos(r, c);
+                model.set_selection(pos.r, pos.c, false, false);
+                self.drag = Some(Drag::Paint);
+                return;
+            }
             if hit == GridHit::HScrollbar {
                 self.drag = Some(Drag::HScroll);
                 self.scroll_from_h(layout, pointer.x);
@@ -293,6 +382,10 @@ impl GridState {
             if hit == GridHit::VScrollbar {
                 self.drag = Some(Drag::VScroll);
                 self.scroll_from_v(layout, pointer.y);
+                return;
+            }
+            if let Some(col) = filter_button_at(layout, model, pointer) {
+                *action = GridAction::FilterMenu(col, pointer);
                 return;
             }
             if let Some(col) = col_resize_at(layout, pointer) {
@@ -313,6 +406,17 @@ impl GridState {
                     initial,
                     size: initial,
                 });
+                return;
+            }
+            if let Some(handle) = self.fill_handle_rect(layout, model)
+                && handle.expand(2.0).contains(pointer)
+            {
+                let source = model.primary_range();
+                self.drag = Some(Drag::Fill {
+                    source,
+                    target: None,
+                });
+                self.fill_preview = None;
                 return;
             }
             match hit {
@@ -349,8 +453,7 @@ impl GridState {
                             .lookup_links(&model.active_sheet_id, pos.r, pos.c)
                             .is_empty()
                     {
-                        // 关联跳转由上层处理；这里先保留选择。
-                        model.set_selection(pos.r, pos.c, false, false);
+                        *action = GridAction::LinkNavigate(pos);
                     } else if modifiers.shift {
                         model.set_selection(pos.r, pos.c, true, false);
                     } else if modifiers.command {
@@ -368,19 +471,47 @@ impl GridState {
         if response.dragged() {
             match self.drag.clone() {
                 Some(Drag::Select) => {
-                    if let GridHit::Body(r, c) = hit {
-                        model.set_selection(r, c, true, false);
+                    self.auto_scroll(layout, pointer);
+                    if let Some(pos) = cell_at_pointer(layout, pointer) {
+                        model.set_selection(pos.r, pos.c, true, false);
+                    }
+                }
+                Some(Drag::Paint) => {
+                    self.auto_scroll(layout, pointer);
+                    if let Some(pos) = cell_at_pointer(layout, pointer) {
+                        model.set_selection(pos.r, pos.c, true, false);
+                    }
+                }
+                Some(Drag::FormulaPoint { anchor }) => {
+                    self.auto_scroll(layout, pointer);
+                    if let Some(pos) = cell_at_pointer(layout, pointer) {
+                        self.point_range =
+                            Some(Range::normalized(anchor.r, anchor.c, pos.r, pos.c));
+                    }
+                }
+                Some(Drag::Fill { source, .. }) => {
+                    self.auto_scroll(layout, pointer);
+                    if let Some(pos) = cell_at_pointer(layout, pointer) {
+                        let target = crate::core::fill::fill_target(source, pos.r, pos.c);
+                        self.fill_preview = target;
+                        self.drag = Some(Drag::Fill { source, target });
                     }
                 }
                 Some(Drag::ColSelect { anchor }) => {
-                    if let Some(c) = layout.col_at(pointer.x) {
-                        model.select_cols(anchor.min(c), anchor.max(c));
-                    }
+                    self.auto_scroll_x(layout, pointer.x);
+                    let c = layout
+                        .col_at(pointer.x)
+                        .or_else(|| layout.cols_scroll.last().map(|col| col.c))
+                        .unwrap_or(anchor);
+                    model.select_cols(anchor.min(c), anchor.max(c));
                 }
                 Some(Drag::RowSelect { anchor }) => {
-                    if let Some(r) = layout.row_at(pointer.y) {
-                        model.select_rows(anchor.min(r), anchor.max(r));
-                    }
+                    self.auto_scroll_y(layout, pointer.y);
+                    let r = layout
+                        .row_at(pointer.y)
+                        .or_else(|| layout.rows_scroll.last().map(|row| row.r))
+                        .unwrap_or(anchor);
+                    model.select_rows(anchor.min(r), anchor.max(r));
                 }
                 Some(Drag::ColResize {
                     col,
@@ -388,6 +519,7 @@ impl GridState {
                     initial,
                     ..
                 }) => {
+                    self.auto_scroll_x(layout, pointer.x);
                     let size = clamp(
                         (initial + (pointer.x - start_x) / self.zoom).round(),
                         24.0,
@@ -412,6 +544,7 @@ impl GridState {
                     initial,
                     ..
                 }) => {
+                    self.auto_scroll_y(layout, pointer.y);
                     let size = clamp(
                         (initial + (pointer.y - start_y) / self.zoom).round(),
                         18.0,
@@ -446,10 +579,43 @@ impl GridState {
                     Drag::RowResize { row, size, .. } => {
                         model.set_row_height(row, size, false);
                     }
+                    Drag::Fill {
+                        source,
+                        target: Some(target),
+                    } => {
+                        *action = GridAction::AutoFill { source, target };
+                    }
+                    Drag::Paint => {
+                        *action = GridAction::FormatPaint(model.primary_range());
+                    }
+                    Drag::FormulaPoint { .. } => {
+                        if let Some(range) = self.point_range.take() {
+                            *action = GridAction::InsertReference(range);
+                        }
+                    }
                     _ => {}
                 }
             }
             self.resize_preview = None;
+            self.fill_preview = None;
+        }
+
+        if formula_editing
+            && response.clicked()
+            && self.point_range.is_none()
+            && let GridHit::Body(r, c) = hit
+        {
+            let pos = model.normalize_pos(r, c);
+            *action = GridAction::InsertReference(Range::single(pos.r, pos.c));
+        }
+
+        if painting
+            && response.clicked()
+            && let GridHit::Body(r, c) = hit
+        {
+            let pos = model.normalize_pos(r, c);
+            model.set_selection(pos.r, pos.c, false, false);
+            *action = GridAction::FormatPaint(Range::single(pos.r, pos.c));
         }
 
         if response.double_clicked() {
@@ -458,30 +624,71 @@ impl GridState {
             } else if let Some(col) = col_resize_at(layout, pointer) {
                 auto_fit_col(model, col);
             } else if let Some(row) = row_resize_at(layout, pointer) {
-                let _ = row;
+                auto_fit_row(model, row);
             }
         }
 
-        if response.secondary_clicked() {
-            if let GridHit::Body(r, c) = hit {
-                if !model.is_selected(r, c) {
-                    model.set_selection(r, c, false, false);
-                }
-                *action = GridAction::ContextMenu(Pos::new(r, c), Pos2::new(pointer.x, pointer.y));
+        if response.secondary_clicked()
+            && let GridHit::Body(r, c) = hit
+        {
+            if !model.is_selected(r, c) {
+                model.set_selection(r, c, false, false);
             }
+            *action = GridAction::ContextMenu(Pos::new(r, c), Pos2::new(pointer.x, pointer.y));
         }
 
         if response.hovered() {
-            self.update_hover(ui, model, layout);
+            self.update_hover(ui, model, layout, painting);
         }
     }
 
-    fn update_hover(&mut self, ui: &mut Ui, _model: &EditorModel, layout: &Layout) {
+    fn fill_handle_rect(&self, layout: &Layout, model: &EditorModel) -> Option<Rect> {
+        if self.editing_cell.is_some() {
+            return None;
+        }
+        let rect = layout.range_rect(model.primary_range())?;
+        let center = rect.right_bottom();
+        Some(Rect::from_center_size(center, Vec2::splat(7.0)))
+    }
+
+    fn auto_scroll(&mut self, layout: &Layout, pointer: Pos2) {
+        self.auto_scroll_x(layout, pointer.x);
+        self.auto_scroll_y(layout, pointer.y);
+    }
+
+    fn auto_scroll_x(&mut self, layout: &Layout, x: f32) {
+        let edge = 26.0;
+        let step = 24.0;
+        if x < layout.body.left() + edge {
+            self.scroll_x = (self.scroll_x - step).max(0.0);
+        } else if x > layout.body.right() - edge {
+            self.scroll_x = (self.scroll_x + step).min(layout.max_scroll_x);
+        }
+    }
+
+    fn auto_scroll_y(&mut self, layout: &Layout, y: f32) {
+        let edge = 26.0;
+        let step = 24.0;
+        if y < layout.body.top() + edge {
+            self.scroll_y = (self.scroll_y - step).max(0.0);
+        } else if y > layout.body.bottom() - edge {
+            self.scroll_y = (self.scroll_y + step).min(layout.max_scroll_y);
+        }
+    }
+
+    fn update_hover(&mut self, ui: &mut Ui, model: &EditorModel, layout: &Layout, painting: bool) {
         let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) else {
             self.hover = None;
             self.hover_resize = None;
             return;
         };
+        if let Some(col) = filter_button_at(layout, model, pointer) {
+            let _ = col;
+            self.hover_resize = None;
+            self.hover = None;
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            return;
+        }
         if let Some(col) = col_resize_at(layout, pointer) {
             self.hover_resize = Some((AxisKind::Col, col));
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -498,7 +705,21 @@ impl GridState {
         match hit_test(layout, pointer) {
             GridHit::Body(r, c) => {
                 self.hover = Some(Pos::new(r, c));
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                let pos = model.normalize_pos(r, c);
+                let linked = ui.input(|i| i.modifiers.alt)
+                    && !model
+                        .lookup_links(&model.active_sheet_id, pos.r, pos.c)
+                        .is_empty();
+                let on_handle = self
+                    .fill_handle_rect(layout, model)
+                    .is_some_and(|rect| rect.expand(2.0).contains(pointer));
+                ui.ctx().set_cursor_icon(if linked {
+                    egui::CursorIcon::PointingHand
+                } else if on_handle || painting {
+                    egui::CursorIcon::Crosshair
+                } else {
+                    egui::CursorIcon::Default
+                });
             }
             GridHit::ColHeader(_) | GridHit::RowHeader(_) => {
                 self.hover = None;
@@ -678,6 +899,70 @@ impl GridState {
                 StrokeKind::Inside,
             );
         }
+
+        for range in &self.reference_ranges {
+            if let Some(rect) = layout.range_rect(*range) {
+                painter.rect_filled(rect, CornerRadius::ZERO, theme.selection_fill);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, theme.selection_border),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        if let Some(range) = self.point_range
+            && let Some(rect) = layout.range_rect(range)
+        {
+            painter.rect_filled(rect, CornerRadius::ZERO, theme.selection_fill);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(2.0, theme.active_border),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some(range) = self.fill_preview
+            && let Some(rect) = layout.range_rect(range)
+        {
+            painter.rect_filled(rect, CornerRadius::ZERO, theme.selection_fill);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, theme.selection_border),
+                StrokeKind::Inside,
+            );
+        }
+        for pos in &self.find_cells {
+            if let Some(rect) = layout.cell_rect(pos.r, pos.c) {
+                painter.rect_filled(rect, CornerRadius::ZERO, theme.selection_fill);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, theme.handle),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        for pos in &self.diff_cells {
+            if let Some(rect) = layout.cell_rect(pos.r, pos.c) {
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, theme.active_border),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        if let Some(handle) = self.fill_handle_rect(layout, model) {
+            painter.rect_filled(handle, CornerRadius::ZERO, theme.handle);
+            painter.rect_stroke(
+                handle,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, theme.handle_border),
+                StrokeKind::Inside,
+            );
+        }
     }
 
     fn draw_headers(
@@ -729,13 +1014,26 @@ impl GridState {
                 [rect.left_top(), rect.left_bottom()],
                 Stroke::new(1.0, theme.header_border),
             );
+            let linked = model.workbook.links.iter().any(|link| {
+                (link.a.sheet_id == model.active_sheet_id && link.a.col == col.c)
+                    || (link.b.sheet_id == model.active_sheet_id && link.b.col == col.c)
+            });
+            if linked {
+                painter.text(
+                    Pos2::new(rect.left() + 7.0, rect.center().y),
+                    Align2::CENTER_CENTER,
+                    "⛓",
+                    FontId::new(9.0, FontFamily::Proportional),
+                    theme.header_text,
+                );
+            }
             if model
                 .sheet()
                 .filter_range
                 .is_some_and(|range| range.c1 <= col.c && range.c2 >= col.c)
             {
                 painter.text(
-                    Pos2::new(rect.right() - 8.0, rect.center().y),
+                    Pos2::new(rect.right() - 12.0, rect.center().y),
                     Align2::CENTER_CENTER,
                     "▾",
                     FontId::new(9.0, FontFamily::Proportional),
@@ -1043,20 +1341,79 @@ fn hit_test(layout: &Layout, pos: Pos2) -> GridHit {
             .map(GridHit::RowHeader)
             .unwrap_or(GridHit::Outside);
     }
-    if let Some(track) = layout.h_track {
-        if track.contains(pos) {
-            return GridHit::HScrollbar;
-        }
+    if let Some(track) = layout.h_track
+        && track.contains(pos)
+    {
+        return GridHit::HScrollbar;
     }
-    if let Some(track) = layout.v_track {
-        if track.contains(pos) {
-            return GridHit::VScrollbar;
-        }
+    if let Some(track) = layout.v_track
+        && track.contains(pos)
+    {
+        return GridHit::VScrollbar;
     }
     match (layout.row_at(pos.y), layout.col_at(pos.x)) {
         (Some(r), Some(c)) => GridHit::Body(r, c),
         _ => GridHit::Outside,
     }
+}
+
+fn cell_at_pointer(layout: &Layout, pointer: Pos2) -> Option<Pos> {
+    if layout.body.width() <= 0.0 || layout.body.height() <= 0.0 {
+        return None;
+    }
+    let x = clamp(
+        pointer.x,
+        layout.body.left(),
+        (layout.body.right() - 1.0).max(layout.body.left()),
+    );
+    let y = clamp(
+        pointer.y,
+        layout.body.top(),
+        (layout.body.bottom() - 1.0).max(layout.body.top()),
+    );
+    let c = layout.col_at(x)?;
+    let r = layout.row_at(y)?;
+    Some(Pos::new(r, c))
+}
+
+fn filter_button_at(layout: &Layout, model: &EditorModel, pos: Pos2) -> Option<u32> {
+    if pos.y >= layout.top || pos.y < layout.rect.top() || pos.x < layout.left {
+        return None;
+    }
+    let c = layout.col_at(pos.x)?;
+    let filter = model.sheet().filter_range?;
+    if c < filter.c1 || c > filter.c2 {
+        return None;
+    }
+    let (x, w) = layout.col_pos(c)?;
+    let button = Rect::from_center_size(
+        Pos2::new(x + w - 12.0, layout.top + HEADER_HEIGHT / 2.0),
+        Vec2::new(12.0, HEADER_HEIGHT - 4.0),
+    );
+    button.contains(pos).then_some(c)
+}
+
+fn auto_fit_row(model: &mut EditorModel, row: u32) {
+    let (_, max_col) = model.used_bounds_for_autofit();
+    let mut lines = 1usize;
+    for c in 0..=max_col.min(160) {
+        let text = model.display_text(model.sheet(), row, c);
+        if text.is_empty() {
+            continue;
+        }
+        let style = model.style_of(model.sheet(), row, c).clone();
+        let width = model.sheet().col_axis.size(c).max(24.0);
+        let char_width = if style.font_size() >= 16 { 10.0 } else { 7.0 };
+        let per_line = ((width - 10.0) / char_width).max(1.0) as usize;
+        let estimated = text.chars().count().div_ceil(per_line).max(1);
+        if style.wrap() {
+            lines = lines.max(estimated);
+        }
+    }
+    let height = (lines as f32 * (model.style_of(model.sheet(), row, 0).font_size() as f32 * 1.35)
+        + 8.0)
+        .max(18.0);
+    model.set_row_height(row, height.min(1000.0), true);
 }
 
 fn col_resize_at(layout: &Layout, pos: Pos2) -> Option<u32> {
@@ -1123,10 +1480,10 @@ fn draw_quadrant(
         for col in cols {
             let cell = sheet.get(row.r, col.c);
             let merge = sheet.get_merge_at(row.r, col.c);
-            if let Some(merge) = merge {
-                if merge.r1 != row.r || merge.c1 != col.c {
-                    continue;
-                }
+            if let Some(merge) = merge
+                && (merge.r1 != row.r || merge.c1 != col.c)
+            {
+                continue;
             }
             let rect = merge.and_then(|m| layout.merge_rect(m)).unwrap_or_else(|| {
                 Rect::from_min_size(Pos2::new(col.x, row.y), Vec2::new(col.w, row.h))
@@ -1160,15 +1517,7 @@ fn draw_quadrant(
                 let skip = editing_cell == Some(Pos::new(row.r, col.c));
                 if !skip {
                     draw_cell_text(
-                        painter,
-                        model,
-                        theme,
-                        sheet,
-                        row.r,
-                        col.c,
-                        rect,
-                        cell,
-                        layout.zoom,
+                        painter, model, theme, sheet, row.r, col.c, rect, cell, layout,
                     );
                 }
                 let style = styles.get(cell.s);
@@ -1180,6 +1529,7 @@ fn draw_quadrant(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_cell_text(
     painter: &Painter,
     model: &EditorModel,
@@ -1189,9 +1539,9 @@ fn draw_cell_text(
     c: u32,
     rect: Rect,
     cell: &crate::core::types::Cell,
-    zoom: f32,
+    layout: &Layout,
 ) {
-    let text = model.display_text(sheet, r, c);
+    let mut text = model.display_text(sheet, r, c);
     if text.is_empty() {
         return;
     }
@@ -1201,7 +1551,7 @@ fn draw_cell_text(
     let align = style
         .h_align
         .unwrap_or_else(|| default_h_align(Some(cell), is_number));
-    let font = grid_font(style, zoom);
+    let font = grid_font(style, layout.zoom);
     let color = if text.starts_with('#') {
         theme.danger
     } else {
@@ -1211,34 +1561,136 @@ fn draw_cell_text(
             .and_then(parse_hex_color)
             .unwrap_or(theme.text)
     };
-    let pad = 7.0 * zoom;
-    let (anchor, x) = match align {
-        HAlign::Left => (Align2::LEFT_CENTER, rect.left() + pad),
-        HAlign::Center => (Align2::CENTER_CENTER, rect.center().x),
-        HAlign::Right => (Align2::RIGHT_CENTER, rect.right() - pad),
+    let pad = 7.0 * layout.zoom;
+    let available = (rect.width() - pad * 2.0).max(1.0);
+    let wrap = style.wrap();
+
+    if !wrap {
+        let measured = painter.layout_no_wrap(text.clone(), font.clone(), color);
+        if measured.size().x > available {
+            if is_number {
+                text = "###".to_owned();
+            } else {
+                // 文本溢出到相邻空单元格。
+                let mut clip = rect;
+                if matches!(align, HAlign::Left | HAlign::Center) {
+                    let mut cc = c + 1;
+                    while cc < MAX_COLS {
+                        if sheet.get(r, cc).is_some() || sheet.get_merge_at(r, cc).is_some() {
+                            break;
+                        }
+                        let Some((x, w)) = layout.col_pos(cc) else {
+                            break;
+                        };
+                        clip.max.x = x + w;
+                        cc += 1;
+                    }
+                }
+                if matches!(align, HAlign::Right | HAlign::Center) {
+                    let mut cc = c;
+                    while cc > 0 {
+                        cc -= 1;
+                        if sheet.get(r, cc).is_some() || sheet.get_merge_at(r, cc).is_some() {
+                            break;
+                        }
+                        let Some((x, _)) = layout.col_pos(cc) else {
+                            break;
+                        };
+                        clip.min.x = x;
+                    }
+                }
+                let p = painter.with_clip_rect(clip);
+                let (anchor, x) = match align {
+                    HAlign::Left => (Align2::LEFT_CENTER, rect.left() + pad),
+                    HAlign::Center => (Align2::CENTER_CENTER, rect.center().x),
+                    HAlign::Right => (Align2::RIGHT_CENTER, rect.right() - pad),
+                };
+                let y = match style.v_align.unwrap_or(VAlign::Middle) {
+                    VAlign::Top => rect.top() + 3.0,
+                    VAlign::Middle => rect.center().y,
+                    VAlign::Bottom => rect.bottom() - 3.0,
+                };
+                let anchor = match style.v_align.unwrap_or(VAlign::Middle) {
+                    VAlign::Top => match align {
+                        HAlign::Left => Align2::LEFT_TOP,
+                        HAlign::Center => Align2::CENTER_TOP,
+                        HAlign::Right => Align2::RIGHT_TOP,
+                    },
+                    VAlign::Middle => anchor,
+                    VAlign::Bottom => match align {
+                        HAlign::Left => Align2::LEFT_BOTTOM,
+                        HAlign::Center => Align2::CENTER_BOTTOM,
+                        HAlign::Right => Align2::RIGHT_BOTTOM,
+                    },
+                };
+                let text_rect = p.text(Pos2::new(x, y), anchor, &text, font.clone(), color);
+                draw_decorations(&p, text_rect, style.underline(), style.strike(), color);
+                return;
+            }
+        }
+    }
+
+    let text_rect = if wrap {
+        let galley = painter.layout(text.clone(), font.clone(), color, available);
+        let x = match align {
+            HAlign::Left => rect.left() + pad,
+            HAlign::Center => rect.center().x - galley.size().x / 2.0,
+            HAlign::Right => rect.right() - pad - galley.size().x,
+        };
+        let y = match style.v_align.unwrap_or(VAlign::Middle) {
+            VAlign::Top => rect.top() + 3.0,
+            VAlign::Middle => rect.center().y - galley.size().y / 2.0,
+            VAlign::Bottom => rect.bottom() - 3.0 - galley.size().y,
+        };
+        let size = galley.size();
+        let p = painter.with_clip_rect(rect);
+        p.galley(Pos2::new(x, y), galley, color);
+        Rect::from_min_size(Pos2::new(x, y), size)
+    } else {
+        let (anchor, x) = match align {
+            HAlign::Left => (Align2::LEFT_CENTER, rect.left() + pad),
+            HAlign::Center => (Align2::CENTER_CENTER, rect.center().x),
+            HAlign::Right => (Align2::RIGHT_CENTER, rect.right() - pad),
+        };
+        let y = match style.v_align.unwrap_or(VAlign::Middle) {
+            VAlign::Top => rect.top() + 3.0,
+            VAlign::Middle => rect.center().y,
+            VAlign::Bottom => rect.bottom() - 3.0,
+        };
+        let anchor = match style.v_align.unwrap_or(VAlign::Middle) {
+            VAlign::Top => match align {
+                HAlign::Left => Align2::LEFT_TOP,
+                HAlign::Center => Align2::CENTER_TOP,
+                HAlign::Right => Align2::RIGHT_TOP,
+            },
+            VAlign::Middle => anchor,
+            VAlign::Bottom => match align {
+                HAlign::Left => Align2::LEFT_BOTTOM,
+                HAlign::Center => Align2::CENTER_BOTTOM,
+                HAlign::Right => Align2::RIGHT_BOTTOM,
+            },
+        };
+        let p = painter.with_clip_rect(rect);
+        p.text(Pos2::new(x, y), anchor, &text, font.clone(), color)
     };
-    let y = match style.v_align.unwrap_or(VAlign::Middle) {
-        VAlign::Top => rect.top() + 3.0,
-        VAlign::Middle => rect.center().y,
-        VAlign::Bottom => rect.bottom() - 3.0,
-    };
-    let anchor = match style.v_align.unwrap_or(VAlign::Middle) {
-        VAlign::Top => match align {
-            HAlign::Left => Align2::LEFT_TOP,
-            HAlign::Center => Align2::CENTER_TOP,
-            HAlign::Right => Align2::RIGHT_TOP,
-        },
-        VAlign::Middle => anchor,
-        VAlign::Bottom => match align {
-            HAlign::Left => Align2::LEFT_BOTTOM,
-            HAlign::Center => Align2::CENTER_BOTTOM,
-            HAlign::Right => Align2::RIGHT_BOTTOM,
-        },
-    };
-    let p = painter.with_clip_rect(rect);
-    let text_rect = p.text(Pos2::new(x, y), anchor, &text, font.clone(), color);
-    if style.underline() {
-        p.line_segment(
+    draw_decorations(
+        &painter.with_clip_rect(rect),
+        text_rect,
+        style.underline(),
+        style.strike(),
+        color,
+    );
+}
+
+fn draw_decorations(
+    painter: &Painter,
+    text_rect: Rect,
+    underline: bool,
+    strike: bool,
+    color: Color32,
+) {
+    if underline {
+        painter.line_segment(
             [
                 Pos2::new(text_rect.left(), text_rect.bottom() - 1.0),
                 Pos2::new(text_rect.right(), text_rect.bottom() - 1.0),
@@ -1246,8 +1698,8 @@ fn draw_cell_text(
             Stroke::new(1.0, color),
         );
     }
-    if style.strike() {
-        p.line_segment(
+    if strike {
+        painter.line_segment(
             [
                 Pos2::new(text_rect.left(), text_rect.center().y),
                 Pos2::new(text_rect.right(), text_rect.center().y),

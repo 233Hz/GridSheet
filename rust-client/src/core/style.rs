@@ -67,12 +67,14 @@ mod tests {
     #[test]
     fn interns_duplicates() {
         let mut registry = StyleRegistry::default();
-        let mut patch = StylePatch::default();
-        patch.bold = Some(true);
+        let patch = StylePatch {
+            bold: Some(true),
+            ..Default::default()
+        };
         let a = registry.intern(crate::core::types::merge_style(None, &patch));
         let b = registry.intern(crate::core::types::merge_style(None, &patch));
         assert_eq!(a, b);
-        assert_eq!(registry.get(Some(a)).bold(), true);
-        assert_eq!(registry.get(None).is_empty(), true);
+        assert!(registry.get(Some(a)).bold());
+        assert!(registry.get(None).is_empty());
     }
 }

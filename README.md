@@ -208,6 +208,27 @@ src/
 
 推荐 Chromium / Edge 最新版。Safari、Firefox 需要支持 `navigator.clipboard` 与 `ClipboardItem` 才能完整使用系统剪贴板；不支持时会退化为应用内剪贴板，编辑与渲染不受影响。
 
+## Rust 桌面客户端
+
+仓库内另有原生 Rust 客户端 `rust-client/`（egui + formualizer + umya-spreadsheet / rust_xlsxwriter），
+不依赖 Web 版运行时，可独立构建：
+
+```bash
+cd rust-client
+cargo run          # 开发运行
+cargo test         # 单元测试
+cargo clippy -- -D warnings
+cargo fmt --check
+```
+
+已实现虚拟网格、冻结/合并、公式计算与补全、智能填充、查找替换、筛选菜单、区域对比、
+关联字段、完整格式工具栏；xlsx / CSV 多表选择与追加导入、公式表名改写、拖拽导入、
+CSV 编码识别、`.gridsheet.gz` 存档迁移与本地自动保存；Windows/Linux Rust CI 已配置。
+客户端带独立软件图标、版本资源与 PerMonitorV2 DPI manifest，并提供正式便携 zip
+（`rust-client/scripts/build-release.ps1`）。细节与剩余工作见
+[`rust-client/README.md`](rust-client/README.md) 与
+[`rust-client/TODO.md`](rust-client/TODO.md)。
+
 ## 开发与测试
 
 ```bash

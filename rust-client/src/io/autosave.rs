@@ -1,13 +1,14 @@
 //! 原生自动保存：用户数据目录下的 gzip JSON，原子写入。
 
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 use directories::ProjectDirs;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 use crate::core::model::EditorModel;
-use crate::core::serialize::{decode_doc, encode_doc, serialize_workbook, workbook_from_doc};
+use crate::core::serialize::{decode_doc, serialize_workbook, workbook_from_doc};
 use crate::core::workbook::Workbook;
 
 pub fn autosave_path() -> Option<PathBuf> {
@@ -21,11 +22,12 @@ pub fn save(model: &EditorModel) -> anyhow::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let doc = serialize_workbook(&model.workbook, &model.active_sheet_id);
-    let bytes = encode_doc(&doc)?;
     let tmp = path.with_extension("tmp");
     {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
+        let file = fs::File::create(&tmp)?;
+        let mut encoder = GzEncoder::new(file, Compression::new(3));
+        serde_json::to_writer(&mut encoder, &doc)?;
+        let file = encoder.finish()?;
         file.sync_all()?;
     }
     fs::rename(&tmp, &path)?;
@@ -43,6 +45,7 @@ pub fn load() -> Option<(Workbook, usize)> {
 mod tests {
     use super::*;
     use crate::core::sample::create_sample_workbook;
+    use crate::core::serialize::encode_doc;
 
     #[test]
     fn round_trips_document_bytes() {

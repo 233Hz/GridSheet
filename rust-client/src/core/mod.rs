@@ -1,10 +1,14 @@
 pub mod axis;
 pub mod benchmark;
 pub mod clipboard;
+pub mod fill;
 pub mod format;
 pub mod formula;
+pub mod formula_suggest;
 pub mod history;
+pub mod merge;
 pub mod model;
+pub mod references;
 pub mod sample;
 pub mod serialize;
 pub mod sheet;

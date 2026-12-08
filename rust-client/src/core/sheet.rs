@@ -91,10 +91,12 @@ impl Sheet {
                 true
             }
             Some(cell) => {
-                if let Some(prev) = &prev {
-                    if prev.v == cell.v && prev.f == cell.f && prev.s == cell.s {
-                        return false;
-                    }
+                if let Some(prev) = &prev
+                    && prev.v == cell.v
+                    && prev.f == cell.f
+                    && prev.s == cell.s
+                {
+                    return false;
                 }
                 let had_formula = prev.as_ref().and_then(|c| c.f.as_ref()).is_some();
                 let has_formula = cell.f.is_some();

@@ -113,3 +113,45 @@ pub fn create_benchmark_workbook(rows: u32) -> Workbook {
     }
     wb
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::EditorModel;
+    use crate::core::types::Range;
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    /// 手动性能回归：`cargo test --release benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual performance regression"]
+    fn benchmark_200k_generation_sort_filter() {
+        let start = Instant::now();
+        let workbook = create_benchmark_workbook(200_000);
+        let generation = start.elapsed();
+        assert_eq!(workbook.sheets[0].cells.len(), 1_200_006);
+        println!("generation 200k x 6: {generation:?}");
+
+        let mut model = EditorModel::new(Some(workbook));
+        let start = Instant::now();
+        let mut keep = HashSet::new();
+        keep.insert("华东".to_owned());
+        keep.insert("华南".to_owned());
+        model.set_filter(Range::new(0, 0, 200_000, 5));
+        model.set_filter_condition(2, Some(keep));
+        let filter = start.elapsed();
+        println!("filter 200k rows: {filter:?}");
+
+        let start = Instant::now();
+        model.sort_range(Range::new(1, 0, 100_000, 5), 3, true);
+        let sort = start.elapsed();
+        println!("sort 100k rows: {sort:?}");
+
+        assert!(
+            generation.as_secs() < 30,
+            "generation too slow: {generation:?}"
+        );
+        assert!(filter.as_secs() < 60, "filter too slow: {filter:?}");
+        assert!(sort.as_secs() < 120, "sort too slow: {sort:?}");
+    }
+}
