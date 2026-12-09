@@ -46,7 +46,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     )
     .or_else(|| regular.clone());
     // 中文字体单份 15 MB 上下，四份一起常驻会明显抬高内存占用（实测整应用 400 MB+）。
-    // 斜体/粗斜体在下面直接复用正体与粗体的字形数据。
+    // 斜体不加载单独的字体文件，改用 epaint 的合成斜体。
 
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
@@ -68,13 +68,8 @@ pub fn install_fonts(ctx: &egui::Context) {
         .cloned()
         .unwrap_or_default();
 
-    // 斜体族复用正体/粗体数据，避免同一份 CJK 字体在内存里存四遍。
-    for (family_name, data_name) in [
-        ("grid-regular", "grid-regular"),
-        ("grid-bold", "grid-bold"),
-        ("grid-italic", "grid-regular"),
-        ("grid-bold-italic", "grid-bold"),
-    ] {
+    // 斜体由 epaint 的合成斜体（TextFormat.italics）绘制，这里只需注册正体/粗体两个族。
+    for (family_name, data_name) in [("grid-regular", "grid-regular"), ("grid-bold", "grid-bold")] {
         if !fonts.font_data.contains_key(data_name) {
             continue;
         }

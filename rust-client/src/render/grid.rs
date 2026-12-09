@@ -49,6 +49,9 @@ pub struct Layout {
     pub scroll_y: f32,
     pub max_scroll_x: f32,
     pub max_scroll_y: f32,
+    /// 仅按「已使用内容」计算的最大滚动量；导航到更远单元格时实际上限会临时放宽。
+    pub nominal_max_scroll_x: f32,
+    pub nominal_max_scroll_y: f32,
     pub zoom: f32,
     pub h_track: Option<Rect>,
     pub h_thumb: Option<Rect>,
@@ -166,6 +169,8 @@ impl Default for Layout {
             scroll_y: 0.0,
             max_scroll_x: 0.0,
             max_scroll_y: 0.0,
+            nominal_max_scroll_x: 0.0,
+            nominal_max_scroll_y: 0.0,
             zoom: 1.0,
             h_track: None,
             h_thumb: None,
@@ -219,6 +224,13 @@ enum Drag {
 pub struct GridState {
     pub scroll_x: f32,
     pub scroll_y: f32,
+    /// 键盘 / 名称框跳转到已用内容之外时临时扩展的滚动上限，
+    /// 让滚动条长度始终按实际内容计算，而不是按 100 万行空表计算。
+    nav_scroll_x: f32,
+    nav_scroll_y: f32,
+    /// 拖动滚动条时按下的位置相对滑块起点的偏移，避免滑块跳到指针中心。
+    h_scroll_grab: f32,
+    v_scroll_grab: f32,
     pub zoom: f32,
     pub hover: Option<Pos>,
     hover_resize: Option<(AxisKind, u32)>,
@@ -243,6 +255,10 @@ impl Default for GridState {
         Self {
             scroll_x: 0.0,
             scroll_y: 0.0,
+            nav_scroll_x: 0.0,
+            nav_scroll_y: 0.0,
+            h_scroll_grab: 0.0,
+            v_scroll_grab: 0.0,
             zoom: 1.0,
             hover: None,
             hover_resize: None,
@@ -299,9 +315,18 @@ impl GridState {
             }
         }
 
-        let mut layout = build_layout(rect, model, self.scroll_x, self.scroll_y, self.zoom);
+        let mut layout = build_layout(
+            rect,
+            model,
+            self.scroll_x,
+            self.scroll_y,
+            self.zoom,
+            self.nav_scroll_x,
+            self.nav_scroll_y,
+        );
         self.scroll_x = layout.scroll_x;
         self.scroll_y = layout.scroll_y;
+        self.settle_nav(&layout);
 
         if !editing || formula_editing {
             self.handle_pointer(
@@ -313,9 +338,18 @@ impl GridState {
                 editing && formula_editing,
                 painting,
             );
-            layout = build_layout(rect, model, self.scroll_x, self.scroll_y, self.zoom);
+            layout = build_layout(
+                rect,
+                model,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                self.nav_scroll_x,
+                self.nav_scroll_y,
+            );
             self.scroll_x = layout.scroll_x;
             self.scroll_y = layout.scroll_y;
+            self.settle_nav(&layout);
         } else if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
             && let GridHit::Body(r, c) = hit_test(&layout, pointer)
@@ -338,32 +372,44 @@ impl GridState {
         self.last_layout.cell_rect(r, c)
     }
 
+    /// 滚动回到已用内容范围内后，收起为远距离导航临时扩展的上限。
+    fn settle_nav(&mut self, layout: &Layout) {
+        if self.scroll_x <= layout.nominal_max_scroll_x {
+            self.nav_scroll_x = 0.0;
+        }
+        if self.scroll_y <= layout.nominal_max_scroll_y {
+            self.nav_scroll_y = 0.0;
+        }
+    }
+
     /// 将指定单元格滚动到可视区域内。
     pub fn reveal(&mut self, model: &mut EditorModel, r: u32, c: u32) {
         let layout = &self.last_layout;
         if layout.body.width() <= 0.0 || layout.body.height() <= 0.0 {
             return;
         }
+        let (mut x, mut y) = (self.scroll_x, self.scroll_y);
         if let Some(rect) = layout.cell_rect(r, c) {
             if rect.left() < layout.body.left() {
-                self.scroll_x = (self.scroll_x - (layout.body.left() - rect.left())).max(0.0);
+                x -= layout.body.left() - rect.left();
             } else if rect.right() > layout.body.right() {
-                self.scroll_x =
-                    (self.scroll_x + (rect.right() - layout.body.right())).min(layout.max_scroll_x);
+                x += rect.right() - layout.body.right();
             }
             if rect.top() < layout.body.top() {
-                self.scroll_y = (self.scroll_y - (layout.body.top() - rect.top())).max(0.0);
+                y -= layout.body.top() - rect.top();
             } else if rect.bottom() > layout.body.bottom() {
-                self.scroll_y = (self.scroll_y + (rect.bottom() - layout.body.bottom()))
-                    .min(layout.max_scroll_y);
+                y += rect.bottom() - layout.body.bottom();
             }
-            return;
+        } else {
+            // 目标在当前视口外（尚未布局），直接滚到单元格起点。
+            let sheet = model.sheet_mut();
+            x = sheet.col_axis.offset(c) * self.zoom;
+            y = sheet.row_axis.offset(r) * self.zoom;
         }
-        let sheet = model.sheet_mut();
-        let x = sheet.col_axis.offset(c) * self.zoom;
-        let y = sheet.row_axis.offset(r) * self.zoom;
-        self.scroll_x = x.max(0.0).min(layout.max_scroll_x);
-        self.scroll_y = y.max(0.0).min(layout.max_scroll_y);
+        self.scroll_x = x.max(0.0);
+        self.scroll_y = y.max(0.0);
+        self.nav_scroll_x = self.nav_scroll_x.max(self.scroll_x);
+        self.nav_scroll_y = self.nav_scroll_y.max(self.scroll_y);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -392,6 +438,9 @@ impl GridState {
             && !formula_editing
             && !painting
         {
+            // 点击网格时收回文本焦点，避免公式栏/名称框继续持有键盘，
+            // 导致 Ctrl+V、方向键等被输入框吃掉。
+            ui.ctx().memory_mut(|memory| memory.stop_text_input());
             self.begin_pointer(ui, model, layout, pointer, hit, action);
         }
 
@@ -408,7 +457,11 @@ impl GridState {
                 self.drag = Some(Drag::Paint);
                 return;
             }
-            self.begin_pointer(ui, model, layout, pointer, hit, action);
+            // 按下时已经分派过一次；同一手势的 drag_started 不能再分派，
+            // 否则 Ctrl 多选会把第二块区域重复插入成两个 1×1 范围（区域对比误报尺寸不同）。
+            if self.drag.is_none() {
+                self.begin_pointer(ui, model, layout, pointer, hit, action);
+            }
             return;
         }
 
@@ -598,19 +651,30 @@ impl GridState {
     ) {
         self.drag = None;
         if hit == GridHit::HScrollbar {
+            self.h_scroll_grab = layout.h_thumb.map_or(0.0, |thumb| {
+                if pointer.x >= thumb.left() && pointer.x <= thumb.right() {
+                    pointer.x - thumb.left()
+                } else {
+                    thumb.width() / 2.0
+                }
+            });
             self.drag = Some(Drag::HScroll);
             self.scroll_from_h(layout, pointer.x);
             return;
         }
         if hit == GridHit::VScrollbar {
+            self.v_scroll_grab = layout.v_thumb.map_or(0.0, |thumb| {
+                if pointer.y >= thumb.top() && pointer.y <= thumb.bottom() {
+                    pointer.y - thumb.top()
+                } else {
+                    thumb.height() / 2.0
+                }
+            });
             self.drag = Some(Drag::VScroll);
             self.scroll_from_v(layout, pointer.y);
             return;
         }
-        if let Some(col) = filter_button_at(layout, model, pointer) {
-            *action = GridAction::FilterMenu(col, pointer);
-            return;
-        }
+        // 边界拖拽优先于筛选漏斗：筛选开启时列头右侧也有漏斗，否则拖边界会被误判成打开筛选。
         if let Some(col) = col_resize_at(layout, pointer) {
             let initial = model.sheet().col_axis.size(col);
             self.drag = Some(Drag::ColResize {
@@ -629,6 +693,10 @@ impl GridState {
                 initial,
                 size: initial,
             });
+            return;
+        }
+        if let Some(col) = filter_button_at(layout, model, pointer) {
+            *action = GridAction::FilterMenu(col, pointer);
             return;
         }
         if let Some(handle) = self.fill_handle_rect(layout, model)
@@ -738,13 +806,6 @@ impl GridState {
             self.hover_resize = None;
             return;
         };
-        if let Some(col) = filter_button_at(layout, model, pointer) {
-            let _ = col;
-            self.hover_resize = None;
-            self.hover = None;
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            return;
-        }
         if let Some(col) = col_resize_at(layout, pointer) {
             self.hover_resize = Some((AxisKind::Col, col));
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -755,6 +816,12 @@ impl GridState {
             self.hover_resize = Some((AxisKind::Row, row));
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             self.hover = None;
+            return;
+        }
+        if filter_button_at(layout, model, pointer).is_some() {
+            self.hover_resize = None;
+            self.hover = None;
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             return;
         }
         self.hover_resize = None;
@@ -795,7 +862,7 @@ impl GridState {
         if span <= 0.0 {
             return;
         }
-        let ratio = clamp((x - track.left() - thumb.width() / 2.0) / span, 0.0, 1.0);
+        let ratio = clamp((x - track.left() - self.h_scroll_grab) / span, 0.0, 1.0);
         self.scroll_x = ratio * layout.max_scroll_x;
     }
 
@@ -807,7 +874,7 @@ impl GridState {
         if span <= 0.0 {
             return;
         }
-        let ratio = clamp((y - track.top() - thumb.height() / 2.0) / span, 0.0, 1.0);
+        let ratio = clamp((y - track.top() - self.v_scroll_grab) / span, 0.0, 1.0);
         self.scroll_y = ratio * layout.max_scroll_y;
     }
 
@@ -1058,45 +1125,53 @@ impl GridState {
                 Pos2::new(col.x + col.w, layout.top),
             );
             painter.rect_filled(rect, CornerRadius::ZERO, bg);
+            let linked = model.workbook.links.iter().any(|link| {
+                (link.a.sheet_id == model.active_sheet_id && link.a.col == col.c)
+                    || (link.b.sheet_id == model.active_sheet_id && link.b.col == col.c)
+            });
+            let in_filter = model.sheet().filter_column_enabled(col.c);
+            let text_color = if active {
+                theme.header_active_text
+            } else {
+                theme.header_text
+            };
+            // 和 Web 一致：有筛选/关联图标时把列字母向左让位，避免重叠。
+            let shift = (if in_filter { 5.0 } else { 0.0 }) + (if linked { 6.0 } else { 0.0 });
             painter.text(
-                rect.center(),
+                Pos2::new(rect.center().x - shift, rect.center().y),
                 Align2::CENTER_CENTER,
                 col_label(col.c),
                 font.clone(),
-                if active {
-                    theme.header_active_text
-                } else {
-                    theme.header_text
-                },
+                text_color,
             );
             painter.line_segment(
                 [rect.left_top(), rect.left_bottom()],
                 Stroke::new(1.0, theme.header_border),
             );
-            let linked = model.workbook.links.iter().any(|link| {
-                (link.a.sheet_id == model.active_sheet_id && link.a.col == col.c)
-                    || (link.b.sheet_id == model.active_sheet_id && link.b.col == col.c)
-            });
             if linked {
                 painter.text(
-                    Pos2::new(rect.left() + 7.0, rect.center().y),
+                    Pos2::new(
+                        rect.right() - if in_filter { 26.0 } else { 13.0 },
+                        rect.center().y,
+                    ),
                     Align2::CENTER_CENTER,
-                    "⛓",
+                    egui_phosphor::regular::LINK,
                     FontId::new(9.0, FontFamily::Proportional),
-                    theme.header_text,
+                    text_color,
                 );
             }
-            if model
-                .sheet()
-                .filter_range
-                .is_some_and(|range| range.c1 <= col.c && range.c2 >= col.c)
-            {
+            if in_filter {
+                let has_condition = model.sheet().filter_conditions.contains_key(&col.c);
                 painter.text(
-                    Pos2::new(rect.right() - 12.0, rect.center().y),
+                    Pos2::new(rect.right() - 11.0, rect.center().y),
                     Align2::CENTER_CENTER,
-                    "▾",
-                    FontId::new(9.0, FontFamily::Proportional),
-                    theme.header_text,
+                    egui_phosphor::regular::FUNNEL,
+                    FontId::new(10.0, FontFamily::Proportional),
+                    if has_condition {
+                        theme.selection_border
+                    } else {
+                        theme.header_text
+                    },
                 );
             }
         }
@@ -1150,12 +1225,12 @@ impl GridState {
 
     fn draw_scrollbars(&self, painter: &Painter, theme: &GridTheme, layout: &Layout) {
         if let (Some(track), Some(thumb)) = (layout.h_track, layout.h_thumb) {
-            painter.rect_filled(track, CornerRadius::ZERO, theme.scroll_track);
-            painter.rect_filled(thumb, CornerRadius::ZERO, theme.scroll_thumb);
+            painter.rect_filled(track, CornerRadius::same(4), theme.scroll_track);
+            painter.rect_filled(thumb, CornerRadius::same(4), theme.scroll_thumb);
         }
         if let (Some(track), Some(thumb)) = (layout.v_track, layout.v_thumb) {
-            painter.rect_filled(track, CornerRadius::ZERO, theme.scroll_track);
-            painter.rect_filled(thumb, CornerRadius::ZERO, theme.scroll_thumb);
+            painter.rect_filled(track, CornerRadius::same(4), theme.scroll_track);
+            painter.rect_filled(thumb, CornerRadius::same(4), theme.scroll_thumb);
         }
     }
 
@@ -1206,7 +1281,12 @@ fn build_layout(
     scroll_x: f32,
     scroll_y: f32,
     zoom: f32,
+    nav_scroll_x: f32,
+    nav_scroll_y: f32,
 ) -> Layout {
+    // 滚动范围按已使用内容计算（对齐 Web）：否则 100 万行空表会让滚动条永远只有几个像素，
+    // 轻轻一拖就跳过上千行。
+    let (used_max_row, used_max_col) = model.used_bounds_for_autofit();
     let sheet = model.sheet_mut();
     let freeze_cols = sheet.freeze_cols;
     let freeze_rows = sheet.freeze_rows;
@@ -1216,10 +1296,18 @@ fn build_layout(
 
     let freeze_w = sheet.col_axis.offset(freeze_cols) * zoom;
     let freeze_h = sheet.row_axis.offset(freeze_rows) * zoom;
-    let total_w = sheet.col_axis.total() * zoom;
-    let total_h = sheet.row_axis.total() * zoom;
-    let max_scroll_x = (total_w - body.width()).max(0.0);
-    let max_scroll_y = (total_h - body.height()).max(0.0);
+    let content_w = sheet.col_axis.offset((used_max_col + 1).min(MAX_COLS)) * zoom;
+    let content_h = sheet.row_axis.offset((used_max_row + 1).min(MAX_ROWS)) * zoom;
+    // Excel 风格：滚动条始终存在，并在已用内容后保留一段空白可滚动区，
+    // 这样小表也能继续向下/向右滚动添加数据，同时滚动条长度仍随内容变化。
+    let buffer_w = sheet.col_axis.default_size * 24.0 * zoom;
+    let buffer_h = sheet.row_axis.default_size * 80.0 * zoom;
+    let content_w = (content_w + buffer_w).max(body.width() + 240.0);
+    let content_h = (content_h + buffer_h).max(body.height() + 240.0);
+    let nominal_max_scroll_x = (content_w - body.width()).max(0.0);
+    let nominal_max_scroll_y = (content_h - body.height()).max(0.0);
+    let max_scroll_x = nominal_max_scroll_x.max(nav_scroll_x);
+    let max_scroll_y = nominal_max_scroll_y.max(nav_scroll_y);
     let scroll_x = clamp(scroll_x, 0.0, max_scroll_x);
     let scroll_y = clamp(scroll_y, 0.0, max_scroll_y);
 
@@ -1310,7 +1398,7 @@ fn build_layout(
         Pos2::new(rect.right(), rect.bottom() - SCROLLBAR),
     );
     let (h_track, h_thumb) = if max_scroll_x > 0.0 {
-        let content = (total_w - freeze_w).max(1.0);
+        let content = (content_w - freeze_w).max(1.0);
         let ratio = clamp(h_track_rect.width() / content, 0.0, 1.0);
         let thumb_w = (h_track_rect.width() * ratio)
             .max(MIN_THUMB)
@@ -1333,7 +1421,7 @@ fn build_layout(
         (None, None)
     };
     let (v_track, v_thumb) = if max_scroll_y > 0.0 {
-        let content = (total_h - freeze_h).max(1.0);
+        let content = (content_h - freeze_h).max(1.0);
         let ratio = clamp(v_track_rect.height() / content, 0.0, 1.0);
         let thumb_h = (v_track_rect.height() * ratio)
             .max(MIN_THUMB)
@@ -1371,6 +1459,8 @@ fn build_layout(
         scroll_y,
         max_scroll_x,
         max_scroll_y,
+        nominal_max_scroll_x,
+        nominal_max_scroll_y,
         zoom,
         h_track,
         h_thumb,
@@ -1441,13 +1531,17 @@ fn filter_button_at(layout: &Layout, model: &EditorModel, pos: Pos2) -> Option<u
     }
     let c = layout.col_at(pos.x)?;
     let filter = model.sheet().filter_range?;
+    if !model.sheet().filter_column_enabled(c) {
+        return None;
+    }
     if c < filter.c1 || c > filter.c2 {
         return None;
     }
     let (x, w) = layout.col_pos(c)?;
-    let button = Rect::from_center_size(
-        Pos2::new(x + w - 12.0, layout.top + HEADER_HEIGHT / 2.0),
-        Vec2::new(12.0, HEADER_HEIGHT - 4.0),
+    let header_h = layout.top - layout.rect.top();
+    let button = Rect::from_min_max(
+        Pos2::new(x + w - 23.0, layout.rect.top()),
+        Pos2::new(x + w - 3.0, layout.rect.top() + header_h),
     );
     button.contains(pos).then_some(c)
 }
@@ -1480,11 +1574,9 @@ fn col_resize_at(layout: &Layout, pos: Pos2) -> Option<u32> {
         return None;
     }
     for col in layout.cols_frozen.iter().chain(layout.cols_scroll.iter()) {
-        if (pos.x - (col.x + col.w)).abs() <= 4.0 {
+        // 加宽到 6px：太窄时拖动边界很容易被识别成整列选择。
+        if (pos.x - (col.x + col.w)).abs() <= 6.0 {
             return Some(col.c);
-        }
-        if (pos.x - col.x).abs() <= 2.0 && col.c > 0 {
-            return Some(col.c - 1);
         }
     }
     None
@@ -1495,11 +1587,8 @@ fn row_resize_at(layout: &Layout, pos: Pos2) -> Option<u32> {
         return None;
     }
     for row in layout.rows_frozen.iter().chain(layout.rows_scroll.iter()) {
-        if (pos.y - (row.y + row.h)).abs() <= 4.0 {
+        if (pos.y - (row.y + row.h)).abs() <= 6.0 {
             return Some(row.r);
-        }
-        if (pos.y - row.y).abs() <= 2.0 && row.r > 0 {
-            return Some(row.r - 1);
         }
     }
     None
@@ -1652,6 +1741,7 @@ fn draw_cell_text(
     let pad = 7.0 * layout.zoom;
     let available = (rect.width() - pad * 2.0).max(1.0);
     let wrap = style.wrap();
+    let italics = style.italic();
 
     if !wrap {
         let measured = painter.layout_no_wrap(text.clone(), font.clone(), color);
@@ -1711,7 +1801,9 @@ fn draw_cell_text(
                         HAlign::Right => Align2::RIGHT_BOTTOM,
                     },
                 };
-                let text_rect = p.text(Pos2::new(x, y), anchor, &text, font.clone(), color);
+                let galley = cell_galley(&p, &text, &font, color, italics, f32::INFINITY);
+                let text_rect = anchor.anchor_size(Pos2::new(x, y), galley.size());
+                p.galley(text_rect.min, galley, color);
                 draw_decorations(&p, text_rect, style.underline(), style.strike(), color);
                 return;
             }
@@ -1719,7 +1811,7 @@ fn draw_cell_text(
     }
 
     let text_rect = if wrap {
-        let galley = painter.layout(text.clone(), font.clone(), color, available);
+        let galley = cell_galley(painter, &text, &font, color, italics, available);
         let x = match align {
             HAlign::Left => rect.left() + pad,
             HAlign::Center => rect.center().x - galley.size().x / 2.0,
@@ -1759,7 +1851,10 @@ fn draw_cell_text(
             },
         };
         let p = painter.with_clip_rect(rect);
-        p.text(Pos2::new(x, y), anchor, &text, font.clone(), color)
+        let galley = cell_galley(&p, &text, &font, color, italics, f32::INFINITY);
+        let text_rect = anchor.anchor_size(Pos2::new(x, y), galley.size());
+        p.galley(text_rect.min, galley, color);
+        text_rect
     };
     draw_decorations(
         &painter.with_clip_rect(rect),
@@ -1799,13 +1894,37 @@ fn draw_decorations(
 
 pub fn grid_font(style: &crate::core::types::CellStyle, zoom: f32) -> FontId {
     let size = (style.font_size() as f32 * zoom).max(6.0);
-    let family = match (style.bold(), style.italic()) {
-        (true, true) => FontFamily::Name("grid-bold-italic".into()),
-        (true, false) => FontFamily::Name("grid-bold".into()),
-        (false, true) => FontFamily::Name("grid-italic".into()),
-        (false, false) => FontFamily::Name("grid-regular".into()),
+    // 斜体交给 epaint 的合成斜体（TextFormat.italics）处理，不再单独选字体族，
+    // 否则复用正体数据时完全看不出倾斜效果。
+    let family = if style.bold() {
+        FontFamily::Name("grid-bold".into())
+    } else {
+        FontFamily::Name("grid-regular".into())
     };
     FontId::new(size, family)
+}
+
+/// 单元格文本排版：支持 epaint 的合成斜体（CJK 也会倾斜），
+/// 以及按可用宽度换行。
+fn cell_galley(
+    painter: &Painter,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    italics: bool,
+    wrap_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font.clone(),
+            color,
+            italics,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = wrap_width;
+    painter.layout_job(job)
 }
 
 fn draw_borders(

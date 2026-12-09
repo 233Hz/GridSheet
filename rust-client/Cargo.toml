@@ -38,6 +38,9 @@ png = "0.17"
 formualizer = { version = "0.17", default-features = false, features = ["workbook", "eval", "common", "parse", "system-clock"] }
 umya-spreadsheet = "3.1"
 rust_xlsxwriter = "0.105"
+# 大文件 xlsx 的流式回退读取（umya 完整解析失败时使用）
+zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
+quick-xml = "0.41"
 
 [build-dependencies]
 winresource = "0.1"

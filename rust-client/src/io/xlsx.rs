@@ -2,14 +2,19 @@
 #![allow(deprecated)]
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use rust_xlsxwriter::{
     Color, Format, FormatAlign, FormatBorder, FormatUnderline, Formula, Workbook as XlsxWorkbook,
 };
 use umya_spreadsheet::{
     BorderStyleValues, HorizontalAlignmentValues, PaneStateValues, VerticalAlignmentValues,
 };
+use zip::ZipArchive;
 
 use crate::core::model::EditorModel;
 use crate::core::sheet::Sheet;
@@ -20,10 +25,27 @@ use crate::core::types::{
 };
 use crate::core::workbook::Workbook;
 
+/// 超过该单元格数时中止导入，避免内存耗尽。
+const MAX_IMPORT_CELLS: usize = 8_000_000;
+
 /// 读取 xlsx，并把第三方解析器中的 panic 转成普通错误，避免导入时闪退。
+///
+/// 完整解析失败时（常见于超大文件或带复杂绘图/批注的工作簿），会退回逐表流式读取：
+/// 仍保留值、公式、样式、合并、列宽行高与冻结，但跳过批注、图表等非表格内容。
 pub fn read_xlsx_guarded(path: &Path) -> anyhow::Result<Workbook> {
+    check_xlsx_container(path)?;
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_xlsx(path))) {
-        Ok(result) => result,
+        Ok(Ok(workbook)) => Ok(workbook),
+        Ok(Err(err)) => {
+            let message = err.to_string();
+            if message.contains("单元格超过") {
+                return Err(err);
+            }
+            match read_xlsx_stream_guarded(path) {
+                Ok(workbook) => Ok(workbook),
+                Err(_) => Err(err),
+            }
+        }
         Err(payload) => {
             let message = payload
                 .downcast_ref::<String>()
@@ -34,9 +56,40 @@ pub fn read_xlsx_guarded(path: &Path) -> anyhow::Result<Workbook> {
                         .map(|text| (*text).to_owned())
                 })
                 .unwrap_or_else(|| "未知解析错误".to_owned());
-            anyhow::bail!("xlsx 解析器异常：{message}")
+            match read_xlsx_stream_guarded(path) {
+                Ok(workbook) => Ok(workbook),
+                Err(fallback) => {
+                    anyhow::bail!("xlsx 解析器异常：{message}；流式回退也失败：{fallback}")
+                }
+            }
         }
     }
+}
+
+fn read_xlsx_stream_guarded(path: &Path) -> anyhow::Result<Workbook> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_xlsx_stream(path))) {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("流式解析器异常"),
+    }
+}
+
+/// 先检查文件容器，给 .xls / 加密文件一个明确提示，而不是让第三方解析器抛 panic。
+fn check_xlsx_container(path: &Path) -> anyhow::Result<()> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 4];
+    let read = file.read(&mut magic)?;
+    if read == 0 {
+        anyhow::bail!("文件为空，无法导入");
+    }
+    if magic[0] == b'P' && magic[1] == b'K' {
+        return Ok(());
+    }
+    if magic == [0xd0, 0xcf, 0x11, 0xe0] {
+        anyhow::bail!(
+            "文件是旧版 .xls 或已加密的工作簿，当前只支持未加密的 .xlsx；请用 Excel 另存为 .xlsx 后重试"
+        );
+    }
+    anyhow::bail!("不是有效的 xlsx 文件（缺少 zip 文件头），请确认文件未损坏并另存为 .xlsx");
 }
 
 pub fn read_xlsx(path: &Path) -> anyhow::Result<Workbook> {
@@ -51,55 +104,13 @@ pub fn read_xlsx(path: &Path) -> anyhow::Result<Workbook> {
 
         for cell in worksheet.get_cells() {
             total_cells += 1;
-            if total_cells > 8_000_000 {
+            if total_cells > MAX_IMPORT_CELLS {
                 anyhow::bail!(
-                    "工作簿单元格超过 800 万，已中止导入以避免内存耗尽；请拆分文件后重试"
+                    "工作簿单元格超过 {} 万，已中止导入以避免内存耗尽；请拆分文件后重试",
+                    MAX_IMPORT_CELLS / 10_000
                 );
             }
-            let coordinate = cell.get_coordinate();
-            let Some(r) = coordinate.get_row_num().checked_sub(1) else {
-                continue;
-            };
-            let Some(c) = coordinate.get_col_num().checked_sub(1) else {
-                continue;
-            };
-            if r >= MAX_ROWS || c >= MAX_COLS {
-                continue;
-            }
-            let mut out = Cell::default();
-            let formula = cell.get_formula();
-            if !formula.is_empty() {
-                out.f = Some(formula.trim_start_matches('=').to_owned());
-            } else {
-                let data_type = cell.get_data_type();
-                match data_type {
-                    "n" => {
-                        if let Some(number) = cell.get_value_number() {
-                            out.v = Some(CellValue::Number(number));
-                        }
-                    }
-                    "b" => {
-                        let text = cell.get_value();
-                        out.v = Some(CellValue::Bool(
-                            text == "1" || text.eq_ignore_ascii_case("TRUE"),
-                        ));
-                    }
-                    "e" => {
-                        out.v = Some(CellValue::Text(cell.get_value().to_string()));
-                    }
-                    _ => {
-                        let text = cell.get_value();
-                        if !text.is_empty() {
-                            out.v = Some(CellValue::Text(text.to_string()));
-                        }
-                    }
-                }
-            }
-            let style = cell_style_from_umya(cell.get_style());
-            if !style.is_empty() {
-                out.s = Some(styles.intern(style));
-            }
-            if !out.is_empty() {
+            if let Some((r, c, out)) = cell_to_internal(cell, &mut styles) {
                 sheet.set_raw(r, c, Some(out));
             }
         }
@@ -153,6 +164,368 @@ pub fn read_xlsx(path: &Path) -> anyhow::Result<Workbook> {
         anyhow::bail!("工作簿中没有可导入的工作表");
     }
     Ok(Workbook::from_sheets(sheets, styles))
+}
+
+/// 完整解析失败时的回退：按工作表流式读取单元格，避免一次性展开整本工作簿。
+fn read_xlsx_stream(path: &Path) -> anyhow::Result<Workbook> {
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|err| anyhow::anyhow!("不是有效的 xlsx（zip）文件：{err}"))?;
+    let sheet_entries = workbook_sheet_entries(&mut archive)?;
+    if sheet_entries.is_empty() {
+        anyhow::bail!("工作簿中没有可导入的工作表");
+    }
+    let mut styles = StyleRegistry::default();
+    let mut sheets = Vec::new();
+    let mut total_cells = 0usize;
+    let mut limit_exceeded = false;
+
+    for (index, (name, entry_path)) in sheet_entries.iter().enumerate() {
+        let mut sheet = Sheet::new(format!("s{}", index + 1), name.clone());
+        if let Ok(entry) = archive.by_name(entry_path) {
+            apply_sheet_xml_extras(&mut sheet, std::io::BufReader::new(entry));
+        }
+        umya_spreadsheet::reader::xlsx::read_sheet_by_name_stream(path, name, |cell| {
+            if limit_exceeded {
+                return;
+            }
+            total_cells += 1;
+            if total_cells > MAX_IMPORT_CELLS {
+                limit_exceeded = true;
+                return;
+            }
+            if let Some((r, c, out)) = cell_to_internal(cell, &mut styles) {
+                sheet.set_raw(r, c, Some(out));
+            }
+        })?;
+        sheets.push(sheet);
+    }
+
+    if limit_exceeded {
+        anyhow::bail!(
+            "工作簿单元格超过 {} 万，已中止导入以避免内存耗尽；请拆分文件后重试",
+            MAX_IMPORT_CELLS / 10_000
+        );
+    }
+    Ok(Workbook::from_sheets(sheets, styles))
+}
+
+fn cell_to_internal(
+    cell: &umya_spreadsheet::Cell,
+    styles: &mut StyleRegistry,
+) -> Option<(u32, u32, Cell)> {
+    let coordinate = cell.get_coordinate();
+    let r = coordinate.get_row_num().checked_sub(1)?;
+    let c = coordinate.get_col_num().checked_sub(1)?;
+    if r >= MAX_ROWS || c >= MAX_COLS {
+        return None;
+    }
+    let mut out = Cell::default();
+    let formula = cell.get_formula();
+    if !formula.is_empty() {
+        out.f = Some(formula.trim_start_matches('=').to_owned());
+    } else {
+        let data_type = cell.get_data_type();
+        match data_type {
+            "n" => {
+                if let Some(number) = cell.get_value_number() {
+                    out.v = Some(CellValue::Number(number));
+                }
+            }
+            "b" => {
+                let text = cell.get_value();
+                out.v = Some(CellValue::Bool(
+                    text == "1" || text.eq_ignore_ascii_case("TRUE"),
+                ));
+            }
+            "e" => {
+                out.v = Some(CellValue::Text(cell.get_value().to_string()));
+            }
+            _ => {
+                let text = cell.get_value();
+                if !text.is_empty() {
+                    out.v = Some(CellValue::Text(text.to_string()));
+                }
+            }
+        }
+    }
+    let style = cell_style_from_umya(cell.get_style());
+    if !style.is_empty() {
+        out.s = Some(styles.intern(style));
+    }
+    (!out.is_empty()).then_some((r, c, out))
+}
+
+/// 从 xlsx 的 workbook.xml + rels 中读取工作表名与对应 XML 路径。
+fn workbook_sheet_entries(archive: &mut ZipArchive<File>) -> anyhow::Result<Vec<(String, String)>> {
+    let workbook = read_zip_entry(archive, "xl/workbook.xml")?;
+    let rels = read_zip_entry(archive, "xl/_rels/workbook.xml.rels").unwrap_or_default();
+    let rel_map = parse_relationship_targets(&rels);
+    let mut sheets = Vec::new();
+    let mut reader = Reader::from_reader(workbook.as_slice());
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                if local_name(event.name().as_ref()) != b"sheet" {
+                    continue;
+                }
+                let mut name = None;
+                let mut rel_id = None;
+                for attr in event.attributes().flatten() {
+                    let key = local_name(attr.key.as_ref());
+                    let value = attr
+                        .unescape_value()
+                        .map(|value| value.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                    match key {
+                        b"name" => name = Some(value),
+                        b"id" => rel_id = Some(value),
+                        _ => {}
+                    }
+                }
+                if let (Some(name), Some(rel_id)) = (name, rel_id)
+                    && let Some(target) = rel_map.get(&rel_id)
+                    && target.contains("worksheets/")
+                {
+                    sheets.push((name, normalize_zip_path(target)));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if sheets.is_empty() {
+        // 极少数文件缺少 rels：按 worksheet 文件序号回退。
+        let mut fallback = Vec::new();
+        for index in 0..archive.len() {
+            let Some(entry) = archive.by_index(index).ok() else {
+                continue;
+            };
+            let name = entry.name().to_owned();
+            if let Some(rest) = name.strip_prefix("xl/worksheets/sheet")
+                && let Some(number) = rest.strip_suffix(".xml")
+                && number.chars().all(|ch| ch.is_ascii_digit())
+            {
+                fallback.push((name.clone(), name));
+            }
+        }
+        fallback.sort_by_key(|(_, name)| name.clone());
+        for (index, (_, path)) in fallback.into_iter().enumerate() {
+            sheets.push((format!("Sheet{}", index + 1), path));
+        }
+    }
+    Ok(sheets)
+}
+
+fn parse_relationship_targets(data: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut reader = Reader::from_reader(data);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                if local_name(event.name().as_ref()) != b"Relationship" {
+                    continue;
+                }
+                let mut id = None;
+                let mut target = None;
+                for attr in event.attributes().flatten() {
+                    let key = local_name(attr.key.as_ref());
+                    let value = attr
+                        .unescape_value()
+                        .map(|value| value.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                    match key {
+                        b"Id" | b"id" => id = Some(value),
+                        b"Target" | b"target" => target = Some(value),
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(target)) = (id, target) {
+                    map.insert(id, target);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    map
+}
+
+fn local_name(name: &[u8]) -> &[u8] {
+    name.rsplit(|byte| *byte == b':').next().unwrap_or(name)
+}
+
+fn normalize_zip_path(target: &str) -> String {
+    let target = target.trim_start_matches('/');
+    let path = if target.starts_with("xl/") {
+        target.to_owned()
+    } else {
+        format!("xl/{target}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> anyhow::Result<Vec<u8>> {
+    let mut entry = archive.by_name(name)?;
+    let mut data = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
+    entry.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// 从 worksheet XML 中补齐流式读取拿不到的合并、列宽、行高和冻结信息。
+fn apply_sheet_xml_extras<R: std::io::BufRead>(sheet: &mut Sheet, source: R) {
+    let mut reader = Reader::from_reader(source);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut merges = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                match local_name(event.name().as_ref()) {
+                    b"mergeCell" => {
+                        let mut range = None;
+                        for attr in event.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == b"ref" {
+                                range = attr
+                                    .unescape_value()
+                                    .ok()
+                                    .map(|value| value.into_owned())
+                                    .or_else(|| {
+                                        Some(String::from_utf8_lossy(&attr.value).into_owned())
+                                    });
+                            }
+                        }
+                        if let Some(range) = range.and_then(|range| parse_range_label(&range))
+                            && range.cell_count() <= 1_000_000
+                        {
+                            merges.push(range);
+                        }
+                    }
+                    b"col" => {
+                        let mut min = None;
+                        let mut max = None;
+                        let mut width = None;
+                        for attr in event.attributes().flatten() {
+                            let value = String::from_utf8_lossy(&attr.value);
+                            match local_name(attr.key.as_ref()) {
+                                b"min" => min = value.parse::<u32>().ok(),
+                                b"max" => max = value.parse::<u32>().ok(),
+                                b"width" => width = value.parse::<f32>().ok(),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(min), Some(max), Some(width)) = (min, max, width)
+                            && width > 0.0
+                        {
+                            let start = min.saturating_sub(1);
+                            let end = max.saturating_sub(1).min(MAX_COLS - 1);
+                            for c in start..=end {
+                                sheet.col_axis.set_size(c, width * 7.0 + 5.0);
+                            }
+                        }
+                    }
+                    b"row" => {
+                        let mut row = None;
+                        let mut height = None;
+                        for attr in event.attributes().flatten() {
+                            let value = String::from_utf8_lossy(&attr.value);
+                            match local_name(attr.key.as_ref()) {
+                                b"r" => row = value.parse::<u32>().ok(),
+                                b"ht" => height = value.parse::<f32>().ok(),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(row), Some(height)) = (row, height)
+                            && height > 0.0
+                        {
+                            sheet
+                                .row_axis
+                                .set_size(row.saturating_sub(1), height / 0.75);
+                        }
+                    }
+                    b"pane" => {
+                        let mut x_split = 0u32;
+                        let mut y_split = 0u32;
+                        let mut state = String::new();
+                        let mut top_left = None;
+                        for attr in event.attributes().flatten() {
+                            let value = String::from_utf8_lossy(&attr.value);
+                            match local_name(attr.key.as_ref()) {
+                                b"xSplit" => {
+                                    x_split = value.parse::<f32>().unwrap_or(0.0).round() as u32
+                                }
+                                b"ySplit" => {
+                                    y_split = value.parse::<f32>().unwrap_or(0.0).round() as u32
+                                }
+                                b"state" => state = value.into_owned(),
+                                b"topLeftCell" => top_left = Some(value.into_owned()),
+                                _ => {}
+                            }
+                        }
+                        if matches!(state.as_str(), "frozen" | "frozenSplit") {
+                            if let Some((r, c)) = top_left.as_deref().and_then(parse_top_left_cell)
+                            {
+                                sheet.freeze_rows = r;
+                                sheet.freeze_cols = c;
+                            } else {
+                                sheet.freeze_rows = y_split;
+                                sheet.freeze_cols = x_split;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    sheet.set_merges(merges);
+}
+
+fn parse_top_left_cell(label: &str) -> Option<(u32, u32)> {
+    let mut col = 0u32;
+    let mut row = 0u32;
+    let mut seen_digit = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphabetic() {
+            if seen_digit {
+                return None;
+            }
+            col = col
+                .checked_mul(26)?
+                .checked_add(ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
+        } else if ch.is_ascii_digit() {
+            seen_digit = true;
+            row = row.checked_mul(10)?.checked_add(ch as u32 - '0' as u32)?;
+        } else {
+            return None;
+        }
+    }
+    if col == 0 || row == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
 }
 
 fn cell_style_from_umya(style: &umya_spreadsheet::Style) -> CellStyle {
@@ -499,6 +872,20 @@ mod tests {
         assert_eq!(restored.sheets[0].freeze_rows, 2);
         assert!(restored.sheets[0].get_merge_at(0, 0).is_some());
         assert!(restored.sheets[0].get(0, 0).is_some());
+    }
+
+    #[test]
+    fn stream_fallback_reads_values_and_extras() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fallback.xlsx");
+        let model = EditorModel::new(Some(create_sample_workbook()));
+        write_xlsx(&model, &path).unwrap();
+        let restored = read_xlsx_stream(&path).unwrap();
+        assert_eq!(restored.sheets[0].name, "销售报表");
+        assert_eq!(restored.sheets[0].freeze_rows, 2);
+        assert!(restored.sheets[0].get_merge_at(0, 0).is_some());
+        assert!(restored.sheets[0].get(0, 0).is_some());
+        assert!(!restored.sheets[0].col_axis.overrides().is_empty());
     }
 
     /// 手动大文件回归：`GRIDSHEET_XLSX=path cargo test --release large_xlsx -- --ignored --nocapture`

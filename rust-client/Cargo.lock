@@ -1563,6 +1563,7 @@ dependencies = [
  "formualizer",
  "png 0.17.16",
  "pretty_assertions",
+ "quick-xml",
  "regex",
  "rfd",
  "rust_xlsxwriter",
@@ -1572,6 +1573,7 @@ dependencies = [
  "thiserror 2.0.21",
  "umya-spreadsheet",
  "winresource",
+ "zip 8.6.0",
 ]
 
 [[package]]

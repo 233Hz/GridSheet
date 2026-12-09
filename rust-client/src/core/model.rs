@@ -1149,11 +1149,36 @@ impl EditorModel {
     // ------------------------------------------------------------------ 筛选
 
     pub fn set_filter(&mut self, range: Range) {
+        let range = norm_range(range);
+        let columns = (range.c1..=range.c2).collect();
+        self.set_filter_columns(range, columns, true);
+    }
+
+    /// 设置筛选区域，并指定实际启用筛选的列与首行是否为标题。
+    pub fn set_filter_columns(&mut self, range: Range, columns: HashSet<u32>, has_header: bool) {
+        let range = norm_range(range);
         let sheet = self.sheet_mut();
-        sheet.filter_range = Some(norm_range(range));
+        sheet.filter_range = Some(range);
+        sheet.filter_columns = columns
+            .into_iter()
+            .filter(|col| *col >= range.c1 && *col <= range.c2)
+            .collect();
+        if sheet.filter_columns.is_empty() {
+            sheet.filter_columns = (range.c1..=range.c2).collect();
+        }
+        sheet.filter_has_header = has_header;
         sheet.filter_conditions.clear();
         sheet.row_axis.clear_hidden();
         self.bump();
+    }
+
+    /// 切换筛选区域是否把第一行当作标题行，并重新应用已有条件。
+    pub fn set_filter_header(&mut self, has_header: bool) {
+        if self.sheet().filter_range.is_none() {
+            return;
+        }
+        self.sheet_mut().filter_has_header = has_header;
+        self.apply_filters();
     }
 
     pub fn clear_filter(&mut self) {
@@ -1182,9 +1207,10 @@ impl EditorModel {
             return;
         };
         let conditions = self.sheet().filter_conditions.clone();
+        let start_row = self.sheet().filter_data_start().unwrap_or(filter.r1);
         let mut hidden = Vec::new();
         if !conditions.is_empty() {
-            for r in filter.r1 + 1..=filter.r2 {
+            for r in start_row..=filter.r2 {
                 for (col, values) in &conditions {
                     if *col < filter.c1 || *col > filter.c2 {
                         continue;
@@ -1204,6 +1230,65 @@ impl EditorModel {
             }
         }
         self.bump();
+    }
+
+    /// 判断筛选区域第一行是否更像标题行。
+    ///
+    /// 纯数字 / 布尔 / 公式的首行一律视为数据，避免没有表头的数据表丢掉第一行；
+    /// 文本首行只有在其下方出现明显不同的数据类型时才视为标题。
+    pub fn filter_range_has_header(&self, range: Range) -> bool {
+        let range = norm_range(range);
+        if range.r1 >= range.r2 {
+            return false;
+        }
+        let sheet = self.sheet();
+        let mut header_score = 0i32;
+        let mut data_score = 0i32;
+        for c in range.c1..=range.c2 {
+            let Some(cell) = sheet.get(range.r1, c) else {
+                continue;
+            };
+            // 有加粗 / 填充 / 边框的首行通常就是标题行，即使整列都是文本。
+            let first_style = self.workbook.styles.get(cell.s);
+            let second_style = sheet
+                .get(range.r1 + 1, c)
+                .map(|cell| self.workbook.styles.get(cell.s));
+            let styled =
+                first_style.bold() || first_style.bg.is_some() || first_style.borders.is_some();
+            let second_styled = second_style
+                .is_some_and(|style| style.bold() || style.bg.is_some() || style.borders.is_some());
+            if styled && !second_styled {
+                header_score += 3;
+            }
+            if cell.f.is_some() {
+                data_score += 2;
+                continue;
+            }
+            match cell.v.as_ref() {
+                Some(CellValue::Number(_)) | Some(CellValue::Bool(_)) => {
+                    data_score += 2;
+                    continue;
+                }
+                Some(CellValue::Text(_)) => {}
+                None => continue,
+            }
+            let mut text_rows = 0;
+            let mut other_rows = 0;
+            let end = range.r2.min(range.r1.saturating_add(30));
+            for r in range.r1 + 1..=end {
+                match sheet.get(r, c).and_then(|cell| cell.v.as_ref()) {
+                    Some(CellValue::Text(_)) => text_rows += 1,
+                    Some(_) => other_rows += 1,
+                    None => {}
+                }
+            }
+            if other_rows > text_rows {
+                header_score += 1;
+            } else {
+                data_score += 1;
+            }
+        }
+        header_score > data_score
     }
 
     // ------------------------------------------------------------------ 撤销 / 重做
@@ -1478,6 +1563,7 @@ impl EditorModel {
 
     pub fn find_matches(
         &self,
+        sheet_id: &str,
         query: &str,
         case_sensitive: bool,
         whole_cell: bool,
@@ -1491,7 +1577,11 @@ impl EditorModel {
         } else {
             query.to_lowercase()
         };
+        // 查找只针对当前工作表（对齐 Web）。
         for sheet in &self.workbook.sheets {
+            if sheet.id != sheet_id {
+                continue;
+            }
             for key in sheet.cells.keys() {
                 let r = key_row(*key);
                 let c = key_col(*key);
@@ -1531,7 +1621,7 @@ fn same_cell(a: Option<&Cell>, b: Option<&Cell>) -> bool {
 }
 
 /// 中文/数字自然排序：`item2` < `item10`，`2` < `10`。
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -1766,5 +1856,31 @@ mod tests {
         assert!(model.sheet().row_axis.is_hidden(2));
         model.clear_filter();
         assert!(!model.sheet().row_axis.is_hidden(2));
+    }
+
+    #[test]
+    fn filter_without_header_includes_first_row() {
+        let mut model = EditorModel::default();
+        let sheet = model.active_sheet_id.clone();
+        for (r, value) in [(0, "1"), (1, "3"), (2, "5")] {
+            model.set_cell_input(&sheet, r, 0, value);
+        }
+        let range = Range::new(0, 0, 2, 0);
+        assert!(!model.filter_range_has_header(range));
+        model.set_filter_columns(range, HashSet::from([0]), false);
+        model.set_filter_condition(0, Some(HashSet::from(["1".to_owned()])));
+        assert!(!model.sheet().row_axis.is_hidden(0));
+        assert!(model.sheet().row_axis.is_hidden(1));
+        assert!(model.sheet().row_axis.is_hidden(2));
+    }
+
+    #[test]
+    fn filter_columns_are_limited_to_selection() {
+        let mut model = EditorModel::default();
+        model.set_filter_columns(Range::new(0, 0, 5, 3), HashSet::from([0, 2]), true);
+        assert!(model.sheet().filter_column_enabled(0));
+        assert!(!model.sheet().filter_column_enabled(1));
+        assert!(model.sheet().filter_column_enabled(2));
+        assert!(!model.sheet().filter_column_enabled(3));
     }
 }

@@ -18,6 +18,10 @@ pub struct Sheet {
     pub freeze_rows: u32,
     pub freeze_cols: u32,
     pub filter_range: Option<Range>,
+    /// 当前筛选区域中真正启用了筛选的列（漏斗按钮只显示在这些列上）。
+    pub filter_columns: HashSet<u32>,
+    /// 筛选区域第一行是否为标题行；无标题的数据表会把第一行也作为筛选值。
+    pub filter_has_header: bool,
     pub filter_conditions: HashMap<u32, HashSet<String>>,
     pub row_axis: Axis,
     pub col_axis: Axis,
@@ -39,6 +43,8 @@ impl Sheet {
             freeze_rows: 0,
             freeze_cols: 0,
             filter_range: None,
+            filter_columns: HashSet::new(),
+            filter_has_header: true,
             filter_conditions: HashMap::new(),
             row_axis: Axis::new(MAX_ROWS, DEFAULT_ROW_HEIGHT, MIN_ROW_HEIGHT),
             col_axis: Axis::new(MAX_COLS, DEFAULT_COL_WIDTH, MIN_COL_WIDTH),
@@ -56,8 +62,20 @@ impl Sheet {
 
     pub fn clear_filter(&mut self) {
         self.filter_range = None;
+        self.filter_columns.clear();
+        self.filter_has_header = true;
         self.filter_conditions.clear();
         self.row_axis.clear_hidden();
+    }
+
+    /// 筛选数据行的起始行（跳过标题行，若该区域被识别为有标题）。
+    pub fn filter_data_start(&self) -> Option<u32> {
+        self.filter_range
+            .map(|range| range.r1 + u32::from(self.filter_has_header))
+    }
+
+    pub fn filter_column_enabled(&self, col: u32) -> bool {
+        self.filter_range.is_some() && self.filter_columns.contains(&col)
     }
 
     pub fn get(&self, r: u32, c: u32) -> Option<&Cell> {
