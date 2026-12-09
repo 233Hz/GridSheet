@@ -1,8 +1,8 @@
 import { get, set, del } from 'idb-keyval'
+import { createMainThreadYielder } from '../core/schedule'
 import {
   decodeDocAsync,
-  encodeDocAsync,
-  serializeWorkbook,
+  encodeWorkbookAsync,
   workbookFromDoc,
 } from '../core/serialize'
 import type { EditorModel } from '../core/model'
@@ -42,6 +42,9 @@ export class AutoSaver {
   private timer: ReturnType<typeof setTimeout> | null = null
   private idle: number | null = null
   private disposed = false
+  private flushing: Promise<void> | null = null
+  private dirtyDuringFlush = false
+  private yieldToMain = createMainThreadYielder()
 
   constructor(
     private model: EditorModel,
@@ -56,6 +59,11 @@ export class AutoSaver {
 
   schedule(delay = 1200): void {
     if (this.disposed) return
+    if (this.flushing) {
+      // 正在分块序列化：结束后补一次，避免写入落后于编辑
+      this.dirtyDuringFlush = true
+      return
+    }
     if (this.timer) clearTimeout(this.timer)
     this.cancelIdle()
     this.onState('saving')
@@ -83,9 +91,28 @@ export class AutoSaver {
     }
     this.cancelIdle()
     if (this.disposed) return
+    if (this.flushing) {
+      this.dirtyDuringFlush = true
+      return this.flushing
+    }
+    this.flushing = this.write()
     try {
-      const doc = serializeWorkbook(this.model.workbook, this.model.activeSheetId)
-      const bytes = await encodeDocAsync(doc)
+      await this.flushing
+    } finally {
+      this.flushing = null
+    }
+    if (this.dirtyDuringFlush && !this.disposed) {
+      this.dirtyDuringFlush = false
+      this.schedule(0)
+    }
+  }
+
+  private async write(): Promise<void> {
+    try {
+      // 分块构建 JSON + 流式 gzip：批间让出主线程，避免大文档存档时卡顿
+      const bytes = await encodeWorkbookAsync(this.model.workbook, this.model.activeSheetId, {
+        yieldToMain: this.yieldToMain,
+      })
       await set(KEY, bytes)
       if (!this.disposed) this.onState('saved')
     } catch (err) {

@@ -36,6 +36,20 @@ export interface SerializedDoc {
   links?: SerializedLink[]
 }
 
+function serializeLinks(workbook: Workbook): SerializedLink[] {
+  return workbook.links.flatMap((link) => {
+    const a = workbook.sheetById(link.a.sheetId)
+    const b = workbook.sheetById(link.b.sheetId)
+    if (!a || !b) return []
+    return [
+      {
+        a: { sheet: a.name, col: link.a.col, r1: link.a.r1, r2: link.a.r2 },
+        b: { sheet: b.name, col: link.b.col, r1: link.b.r1, r2: link.b.r2 },
+      },
+    ]
+  })
+}
+
 export function serializeWorkbook(workbook: Workbook, activeSheetId: string): SerializedDoc {
   const sheets: SerializedSheet[] = workbook.sheets.map((sheet) => {
     const cells: SerializedSheet['cells'] = []
@@ -65,17 +79,7 @@ export function serializeWorkbook(workbook: Workbook, activeSheetId: string): Se
     activeSheetIndex: Math.max(0, workbook.sheets.findIndex((s) => s.id === activeSheetId)),
     styles: workbook.styles.toJSON(),
     sheets,
-    links: workbook.links.flatMap((link) => {
-      const a = workbook.sheetById(link.a.sheetId)
-      const b = workbook.sheetById(link.b.sheetId)
-      if (!a || !b) return []
-      return [
-        {
-          a: { sheet: a.name, col: link.a.col, r1: link.a.r1, r2: link.a.r2 },
-          b: { sheet: b.name, col: link.b.col, r1: link.b.r1, r2: link.b.r2 },
-        },
-      ]
-    }),
+    links: serializeLinks(workbook),
   }
 }
 
@@ -173,4 +177,106 @@ export async function decodeDocAsync(bytes: Uint8Array | ArrayBuffer): Promise<S
     .pipeThrough(new DecompressionStream('gzip'))
   const json = await new Response(stream).text()
   return JSON.parse(json) as SerializedDoc
+}
+
+export interface EncodeWorkbookOptions {
+  /** 每批序列化的单元格数量（默认 2 万） */
+  chunkSize?: number
+  /** 批次之间让出主线程 */
+  yieldToMain?: () => Promise<void>
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  let total = 0
+  for (const chunk of chunks) total += chunk.length
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.length
+  }
+  return out
+}
+
+/**
+ * 分块序列化 + 流式 gzip：把「构建 cells 数组」「JSON.stringify」拆成小批，
+ * 批间让出主线程，避免大文档自动存档时出现数百毫秒的卡顿。
+ * 产出的 JSON 与 serializeWorkbook + encodeDoc 完全一致。
+ */
+export async function encodeWorkbookAsync(
+  workbook: Workbook,
+  activeSheetId: string,
+  options: EncodeWorkbookOptions = {},
+): Promise<Uint8Array> {
+  if (!hasStreamCompression()) return encodeDoc(serializeWorkbook(workbook, activeSheetId))
+  const chunkSize = Math.max(1000, options.chunkSize ?? 20_000)
+  const yieldToMain =
+    options.yieldToMain ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
+  const compression = new CompressionStream('gzip')
+  const writer = compression.writable.getWriter()
+  const reader = compression.readable.getReader()
+  const encoder = new TextEncoder()
+  const output: Uint8Array[] = []
+  const pump = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) output.push(value)
+    }
+  })().catch(() => {
+    // 生成过程中出错时压缩流会被 abort，这里吞掉对应的读取异常
+  })
+  const push = (text: string) => writer.write(encoder.encode(text))
+
+  try {
+    const sheetIndex = Math.max(0, workbook.sheets.findIndex((sheet) => sheet.id === activeSheetId))
+    await push(
+      `{"version":1,"savedAt":${Date.now()},"activeSheetIndex":${sheetIndex},"styles":${JSON.stringify(workbook.styles.toJSON())},"sheets":[`,
+    )
+    for (let s = 0; s < workbook.sheets.length; s++) {
+      const sheet = workbook.sheets[s]
+      if (s > 0) await push(',')
+      const color = sheet.color ? `,"color":${JSON.stringify(sheet.color)}` : ''
+      await push(
+        `{"name":${JSON.stringify(sheet.name)}${color},"freezeRows":${sheet.freezeRows},"freezeCols":${sheet.freezeCols},"cells":[`,
+      )
+      // 先取快照，避免序列化期间用户编辑导致同一张表前后不一致
+      const entries = [...sheet.cells]
+      for (let i = 0; i < entries.length; i += chunkSize) {
+        const end = Math.min(i + chunkSize, entries.length)
+        const part: SerializedSheet['cells'] = []
+        for (let j = i; j < end; j++) {
+          const [k, cell] = entries[j]
+          part.push([
+            keyRow(k),
+            keyCol(k),
+            cell.v === undefined ? null : cell.v,
+            cell.f ?? null,
+            cell.s ?? null,
+          ])
+        }
+        // JSON.stringify(part) 形如 "[[...],[...]]"，去掉首尾方括号后拼接
+        const json = JSON.stringify(part)
+        await push((i > 0 ? ',' : '') + json.slice(1, -1))
+        await yieldToMain()
+      }
+      const merges = JSON.stringify(sheet.merges.map((m) => [m.r1, m.c1, m.r2, m.c2]))
+      await push(
+        `],"merges":${merges},"colWidths":${JSON.stringify(sheet.colAxis.overridesIn())},"rowHeights":${JSON.stringify(sheet.rowAxis.overridesIn())}}`,
+      )
+      await yieldToMain()
+    }
+    await push(`],"links":${JSON.stringify(serializeLinks(workbook))}}`)
+    await writer.close()
+  } catch (err) {
+    try {
+      await writer.abort(err)
+    } catch {
+      // ignore
+    }
+    throw err
+  }
+  await pump
+  return concatBytes(output)
 }

@@ -14,6 +14,8 @@ type DragState =
       kind: 'colResize'
       pointerId: number
       col: number
+      /** 同时调整的列：多选整列时包含全部选中列 */
+      cols: number[]
       startX: number
       initialSize: number
       size: number
@@ -22,12 +24,17 @@ type DragState =
       kind: 'rowResize'
       pointerId: number
       row: number
+      /** 同时调整的行：多选整行时包含全部选中行 */
+      rows: number[]
       startY: number
       initialSize: number
       size: number
     }
   | { kind: 'hScroll'; pointerId: number; grab: number }
   | { kind: 'vScroll'; pointerId: number; grab: number }
+
+/** 多选整行 / 整列后拖动尺寸时，最多同时调整的数量（避免 Ctrl+A 后误改上万行） */
+const MULTI_RESIZE_LIMIT = 5000
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -195,6 +202,7 @@ export class EditorInteractions {
         kind: 'colResize',
         pointerId: e.pointerId,
         col: resizeCol,
+        cols: this.resizeColTargets(resizeCol),
         startX: x,
         initialSize: size,
         size,
@@ -210,6 +218,7 @@ export class EditorInteractions {
         kind: 'rowResize',
         pointerId: e.pointerId,
         row: resizeRow,
+        rows: this.resizeRowTargets(resizeRow),
         startY: y,
         initialSize: size,
         size,
@@ -436,11 +445,12 @@ export class EditorInteractions {
         const delta = (x - this.drag.startX) / this.renderer.zoom
         const size = clamp(Math.round(this.drag.initialSize + delta), 24, 2000)
         this.drag.size = size
+        const count = this.drag.cols.length
         this.renderer.resizeGuide = {
           axis: 'col',
           index: this.drag.col,
           pos: this.renderer.colX(this.drag.col) + size * this.renderer.zoom,
-          label: `${size} px`,
+          label: count > 1 ? `${count} 列 · ${size} px` : `${size} px`,
         }
         this.renderer.requestDraw()
         break
@@ -449,11 +459,12 @@ export class EditorInteractions {
         const delta = (y - this.drag.startY) / this.renderer.zoom
         const size = clamp(Math.round(this.drag.initialSize + delta), 18, 1000)
         this.drag.size = size
+        const count = this.drag.rows.length
         this.renderer.resizeGuide = {
           axis: 'row',
           index: this.drag.row,
           pos: this.renderer.rowY(this.drag.row) + size * this.renderer.zoom,
-          label: `${size} px`,
+          label: count > 1 ? `${count} 行 · ${size} px` : `${size} px`,
         }
         this.renderer.requestDraw()
         break
@@ -490,10 +501,10 @@ export class EditorInteractions {
       this.renderer.requestDraw()
     } else if (drag.kind === 'colResize') {
       this.renderer.resizeGuide = null
-      store.setColWidth(drag.col, drag.size)
+      store.setColWidths(drag.cols, drag.size)
     } else if (drag.kind === 'rowResize') {
       this.renderer.resizeGuide = null
-      store.setRowHeight(drag.row, drag.size)
+      store.setRowHeights(drag.rows, drag.size)
     } else if (drag.kind === 'formulaPoint') {
       const range = this.renderer.pointRange
       this.renderer.pointRange = null
@@ -534,6 +545,28 @@ export class EditorInteractions {
     if (y < 30 + edge) dy = -24
     else if (y > this.renderer.height - edge) dy = 24
     if (dx || dy) this.renderer.scrollBy(dx, dy)
+  }
+
+  /** 多选整列后拖动列宽：所有选中的整列一起调整；否则只调整当前列 */
+  private resizeColTargets(col: number): number[] {
+    const cols = new Set<number>()
+    for (const range of getModel().selection.ranges) {
+      if (range.r1 !== 0 || range.r2 !== MAX_ROWS - 1) continue
+      for (let c = range.c1; c <= range.c2; c++) cols.add(c)
+    }
+    if (cols.size > 1 && cols.size <= MULTI_RESIZE_LIMIT && cols.has(col)) return [...cols]
+    return [col]
+  }
+
+  /** 多选整行后拖动行高：所有选中的整行一起调整；否则只调整当前行 */
+  private resizeRowTargets(row: number): number[] {
+    const rows = new Set<number>()
+    for (const range of getModel().selection.ranges) {
+      if (range.c1 !== 0 || range.c2 !== MAX_COLS - 1) continue
+      for (let r = range.r1; r <= range.r2; r++) rows.add(r)
+    }
+    if (rows.size > 1 && rows.size <= MULTI_RESIZE_LIMIT && rows.has(row)) return [...rows]
+    return [row]
   }
 
   private handleDoubleClick(e: MouseEvent): void {

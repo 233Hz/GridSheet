@@ -46,11 +46,15 @@ describe('xlsx 导出 / 导入', () => {
     const sheetExtra = extras.get('报表')
     expect(sheetExtra).toBeTruthy()
     expect(sheetExtra!.freezeRows).toBe(2)
-    const headerStyle = sheetExtra!.styles.get('A2')
+    const styleAt = (ref: string) => {
+      const id = sheetExtra!.styleIds.get(ref)
+      return id === undefined ? undefined : sheetExtra!.palette[id]
+    }
+    const headerStyle = styleAt('A2')
     expect(headerStyle?.bold).toBe(true)
     expect(headerStyle?.bg?.toUpperCase()).toBe('#4F46E5')
     expect(headerStyle?.hAlign).toBe('center')
-    const dateStyle = sheetExtra!.styles.get('A3')
+    const dateStyle = styleAt('A3')
     expect(dateStyle?.numFmt).toBe('date')
   })
 

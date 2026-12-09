@@ -185,6 +185,53 @@ export class FormulaEngine {
     this.clearCache()
   }
 
+  /**
+   * 分块同步：按行区块写入，每块写完立即重算，块间让出主线程。
+   * 用于导入大工作簿——单个区块只占几十毫秒，避免一次 1 秒以上的冻结。
+   * 返回 true 表示已完整同步；false 表示被取消（表仍处于 dirty 状态，
+   * 下次 ensureAllSynced 会整表同步兜底）。
+   */
+  async syncSheetChunked(
+    sheet: Sheet,
+    options: { yieldToMain: () => Promise<void>; isCancelled?: () => boolean },
+  ): Promise<boolean> {
+    this.registerSheet(sheet)
+    const id = this.hfId(sheet)
+    if (id === null) return true
+    if (!this.dirty.has(sheet.id)) return true
+    const { maxRow, maxCol } = sheet.usedBounds()
+    const rows = Math.max(1, maxRow + 1)
+    const cols = Math.max(1, maxCol + 1)
+    // 每块约 6000 个单元格（实测约 50–60ms），列多时自动减少行数
+    const rowsPerBlock = Math.max(1, Math.min(1000, Math.floor(6000 / cols)))
+    try {
+      for (let start = 0; start < rows; start += rowsPerBlock) {
+        const end = Math.min(start + rowsPerBlock, rows)
+        const matrix: RawCellContent[][] = new Array(end - start)
+        for (let r = start; r < end; r++) {
+          const row: RawCellContent[] = new Array(cols).fill(null)
+          for (let c = 0; c < cols; c++) {
+            const cell = sheet.get(r, c)
+            if (cell) row[c] = this.content(cell)
+          }
+          matrix[r - start] = row
+        }
+        this.hf.setCellContents({ sheet: id, row: start, col: 0 }, matrix)
+        // 同步过程中若表格已被整表同步（dirty 被清除）或被取消，立即停止
+        if (!this.dirty.has(sheet.id) || options.isCancelled?.()) return false
+        await options.yieldToMain()
+        if (!this.dirty.has(sheet.id) || options.isCancelled?.()) return false
+      }
+    } catch (err) {
+      console.warn('[formula] syncSheetChunked failed，退回整表同步', err)
+      this.syncSheet(sheet)
+      return true
+    }
+    this.dirty.delete(sheet.id)
+    this.clearCache()
+    return true
+  }
+
   /** 确保某张表已经进入公式引擎（进入公式前调用） */
   ensureSynced(sheet: Sheet): void {
     if (this.dirty.has(sheet.id) || !this.sheetIds.has(sheet.id)) this.syncSheet(sheet)
@@ -201,6 +248,11 @@ export class FormulaEngine {
   getComputed(sheet: Sheet, r: number, c: number, cell: Cell | undefined): ComputedCell {
     if (!cell) return EMPTY_COMPUTED
     if (cell.f === undefined) {
+      return { value: (cell.v ?? null) as CellValue, error: null }
+    }
+    // 公式引擎还没同步（如刚导入大文件、后台分块同步中）：
+    // 先用文件里的缓存结果占位，避免公式列整列空白
+    if (this.dirty.has(sheet.id)) {
       return { value: (cell.v ?? null) as CellValue, error: null }
     }
     const id = this.hfId(sheet)

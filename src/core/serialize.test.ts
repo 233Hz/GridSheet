@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { Workbook } from './workbook'
 import { EditorModel } from './model'
-import { decodeDoc, decodeDocAsync, encodeDoc, encodeDocAsync, serializeWorkbook, workbookFromDoc } from './serialize'
+import {
+  decodeDoc,
+  decodeDocAsync,
+  encodeDoc,
+  encodeDocAsync,
+  encodeWorkbookAsync,
+  serializeWorkbook,
+  workbookFromDoc,
+} from './serialize'
 
 describe('序列化 / 反序列化', () => {
   it('保留单元格、样式、合并、冻结与尺寸', () => {
@@ -61,6 +69,36 @@ describe('序列化 / 反序列化', () => {
     expect(decodeDoc(bytes).sheets[0].cells[0][2]).toBe('hello')
     const decoded = await decodeDocAsync(bytes)
     expect(decoded.sheets[0].cells[0][2]).toBe('hello')
+  })
+
+  it('分块异步编码与一次编码结果一致', async () => {
+    const workbook = new Workbook(false)
+    const sheet = workbook.addSheet('数据')
+    const style = workbook.styles.intern({ bold: true, numFmt: 'date' })
+    sheet.setRaw(0, 0, { v: '标题' })
+    for (let r = 1; r <= 250; r++) {
+      sheet.setRaw(r, 0, { v: r, s: style })
+      sheet.setRaw(r, 1, { v: `行${r}` })
+    }
+    sheet.addMerge({ r1: 0, c1: 0, r2: 0, c2: 1 })
+    sheet.colAxis.setSize(0, 160)
+    sheet.rowAxis.setSize(0, 40)
+    workbook.links.push({
+      id: 'k-chunk',
+      a: { sheetId: sheet.id, col: 0, r1: 1, r2: 250 },
+      b: { sheetId: sheet.id, col: 1, r1: 1, r2: 250 },
+    })
+    const expected = serializeWorkbook(workbook, sheet.id)
+    const bytes = await encodeWorkbookAsync(workbook, sheet.id, {
+      chunkSize: 1000,
+      yieldToMain: async () => {},
+    })
+    expect(bytes.length).toBeGreaterThan(0)
+    const decoded = decodeDoc(bytes)
+    expect(decoded.sheets).toEqual(expected.sheets)
+    expect(decoded.styles).toEqual(expected.styles)
+    expect(decoded.links).toEqual(expected.links)
+    expect(decoded.activeSheetIndex).toBe(expected.activeSheetIndex)
   })
 
   it('可只还原指定工作表', () => {

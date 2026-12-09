@@ -24,6 +24,7 @@ import {
   rangeToTSV,
 } from '../core/clipboard'
 import { mergeStyle } from '../core/style'
+import { createMainThreadYielder } from '../core/schedule'
 import { parseInput } from '../core/format'
 import { GridRenderer } from '../render/renderer'
 import { readGridTheme } from '../render/theme'
@@ -192,7 +193,9 @@ export interface EditorState {
   mergeCells: () => void
   unmergeCells: () => void
   setColWidth: (col: number, width: number) => void
+  setColWidths: (cols: number[], width: number) => void
   setRowHeight: (row: number, height: number) => void
+  setRowHeights: (rows: number[], height: number) => void
   autoFitColumn: (col: number) => void
   autoFitRow: (row: number) => void
   freezeAtActive: () => void
@@ -273,6 +276,8 @@ export interface EditorState {
 let modelRef: EditorModel | null = null
 let rendererRef: GridRenderer | null = null
 let autosaver: AutoSaver | null = null
+/** 后台分块任务（公式同步等）使用的让出主线程调度器 */
+const yieldToMain = createMainThreadYielder()
 let toastSeq = 0
 let clipboardFallback = false
 let autosaveSuspended = false
@@ -654,6 +659,24 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     })
   }
 
+  /**
+   * 公式同步策略：小工作簿直接算完（感知不到）；大工作簿等首帧之后分块同步，
+   * 计算期间公式格显示 xlsx 里的缓存结果，避免导入瞬间长时间冻结。
+   */
+  const scheduleFormulaSync = (model: EditorModel) => {
+    const count = model.totalFormulaCount()
+    if (count === 0) return
+    if (count <= 5000) {
+      model.syncAllFormulas()
+      return
+    }
+    setTimeout(() => {
+      void model.syncAllFormulasAsync(yieldToMain).then(() => {
+        if (getModel() === model) rendererRef?.requestDraw()
+      })
+    }, 150)
+  }
+
   const adopt = (workbook: Workbook, options: { persist?: boolean; message?: string } = {}) => {
     const model = getModel()
     pendingImport = null
@@ -661,7 +684,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     autosaveSuspended = options.persist === false
     if (autosaveSuspended) autosaver?.cancel()
     model.reset(workbook)
-    if (model.workbookHasFormulas()) model.syncAllFormulas()
+    scheduleFormulaSync(model)
     if (rendererRef) rendererRef.pointRange = null
     rendererRef?.setZoom(1)
     rendererRef?.setScroll(0, 0)
@@ -679,8 +702,11 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       editPointing: false,
       find: { ...get().find, open: false, matches: [], index: 0, searching: false },
     })
-    if (options.persist !== false) autosaver?.schedule()
-    else autosaver?.cancel()
+    if (options.persist !== false) {
+      // 大文档导入后把首次自动存档推迟一点，避免和首屏绘制、公式后台同步抢主线程
+      const cells = workbook.sheets.reduce((total, sheet) => total + sheet.cells.size, 0)
+      autosaver?.schedule(cells > 300_000 ? 4000 : 1200)
+    } else autosaver?.cancel()
     if (options.message) notify(options.message)
   }
 
@@ -1127,8 +1153,16 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       getModel().setColWidth(col, width)
     },
 
+    setColWidths: (cols, width) => {
+      getModel().setColWidths(cols, width)
+    },
+
     setRowHeight: (row, height) => {
       getModel().setRowHeight(row, height)
+    },
+
+    setRowHeights: (rows, height) => {
+      getModel().setRowHeights(rows, height)
     },
 
     autoFitColumn: (col) => {
@@ -1264,13 +1298,22 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         return
       }
       const sel = model.primaryRange
+      // 选中整列（点击 / 拖拽列头，含 Shift、Ctrl 多选）时只对选中的列开启筛选
+      const wholeColumns = sel.r1 === 0 && sel.r2 === MAX_ROWS - 1
+      // 选中整行或整表时没有列信息，回退到有内容区域
       const normalSelection =
+        !wholeColumns &&
         sel.r2 > sel.r1 &&
         sel.r2 < MAX_ROWS - 1 &&
         sel.c2 < MAX_COLS - 1
-      let range: Range = normalSelection
-        ? { ...sel }
-        : { r1: 0, c1: 0, r2: used.maxRow, c2: used.maxCol }
+      let range: Range
+      if (wholeColumns) {
+        range = { r1: 0, c1: sel.c1, r2: used.maxRow, c2: Math.min(sel.c2, used.maxCol) }
+      } else if (normalSelection) {
+        range = { ...sel }
+      } else {
+        range = { r1: 0, c1: 0, r2: used.maxRow, c2: used.maxCol }
+      }
       // 跳过跨列表题行（例如合并后的标题）
       while (range.r1 < range.r2) {
         const merge = sheet.getMergeAt(range.r1, range.c1)
@@ -1285,7 +1328,11 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         return
       }
       model.setFilter(range)
-      notify('已开启筛选：点击表头右侧的漏斗按钮设置条件')
+      notify(
+        range.c1 === range.c2
+          ? `已开启筛选：仅作用于 ${colLabel(range.c1)} 列，点击表头右侧的漏斗按钮设置条件`
+          : '已开启筛选：点击表头右侧的漏斗按钮设置条件',
+      )
     },
 
     openFilterMenu: (col, x, y) => {
@@ -1800,6 +1847,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         }
         getModel().setActiveSheet(added[0].id)
         rendererRef?.setScroll(0, 0)
+        scheduleFormulaSync(getModel())
         notify(`已追加 ${added.length} 个工作表`)
         return
       }

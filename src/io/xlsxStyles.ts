@@ -11,7 +11,14 @@ import { mapExcelNumberFormat } from '../core/format'
  */
 
 export interface SheetExtras {
-  styles: Map<string, CellStyle>
+  /** 单元格地址（A1 形式）→ 样式调色板下标 */
+  styleIds: Map<string, number>
+  /** 工作簿级样式调色板，下标即 styleIds 的值（对象在单元格之间共享） */
+  palette: CellStyle[]
+  /** 列宽（列序号, 像素） */
+  colWidths: Array<[number, number]>
+  /** 行高（行序号, 像素；隐藏行按 8px 处理，与旧行为一致） */
+  rowHeights: Array<[number, number]>
   freezeRows: number
   freezeCols: number
 }
@@ -284,16 +291,181 @@ function normalizeSheetPath(target: string): string {
   return 'xl/' + target.replace(/^\.\//, '')
 }
 
+/** 只解压样式相关部件，避免整包解压（sharedStrings 往往最大） */
+function wantedEntry(name: string): boolean {
+  return (
+    name === 'xl/styles.xml' ||
+    name === 'xl/workbook.xml' ||
+    name === 'xl/_rels/workbook.xml.rels' ||
+    /(^|\/)worksheets\/[^/]+\.xml$/.test(name)
+  )
+}
+
+const SPACE = 32
+const GT = 62
+const SLASH = 47
+const EQ = 61
+const QUOTE = 34
+const REF_CODE = 114
+const STYLE_CODE = 115
+
+/**
+ * 在单个标签字符串上查找属性值。
+ * 只搜索标签本身（先 slice 再查），避免「找不到属性时 indexOf 扫到整张表末尾」。
+ */
+function attrIn(tag: string, name: string): string | null {
+  const needle = name + '="'
+  let i = 0
+  while (true) {
+    const at = tag.indexOf(needle, i)
+    if (at < 0) return null
+    const prev = at === 0 ? SPACE : tag.charCodeAt(at - 1)
+    if (prev <= SPACE) {
+      const start = at + needle.length
+      const end = tag.indexOf('"', start)
+      if (end < 0) return null
+      return tag.slice(start, end)
+    }
+    i = at + 1
+  }
+}
+
+/**
+ * 扫描工作表 XML，记录「单元格地址 → 样式下标」。
+ * 只处理带 s 属性且样式非空白的单元格：单遍定位 `<c` 标签，标签内只用字符码
+ * 提取 r / s 两个属性，不额外创建标签字符串（60 万格可省掉 60 万次 slice）。
+ */
+function scanStyleIds(xml: string, styleCount: number, hasStyle: boolean[]): Map<string, number> {
+  const out = new Map<string, number>()
+  let i = 0
+  while (true) {
+    const open = xml.indexOf('<c', i)
+    if (open < 0) break
+    // `<c` 后必须是空格 / '/' / '>'，排除 <cols>、<cfRule> 等
+    const kind = xml.charCodeAt(open + 2)
+    if (kind !== SPACE && kind !== SLASH && kind !== GT) {
+      i = open + 2
+      continue
+    }
+    const end = xml.indexOf('>', open + 3)
+    if (end < 0) break
+    let ref: string | null = null
+    let sid = -1
+    let p = open + 3
+    while (p < end) {
+      // 跳到属性名前
+      while (p < end && xml.charCodeAt(p) <= SPACE) p += 1
+      if (p >= end) break
+      const nameStart = p
+      while (p < end && xml.charCodeAt(p) !== EQ) p += 1
+      if (p >= end) break
+      const nameLen = p - nameStart
+      let q = p + 1
+      while (q < end && xml.charCodeAt(q) <= SPACE) q += 1
+      if (xml.charCodeAt(q) !== QUOTE) {
+        p = q + 1
+        continue
+      }
+      const valueStart = q + 1
+      const valueEnd = xml.indexOf('"', valueStart)
+      if (valueEnd < 0 || valueEnd > end) break
+      p = valueEnd + 1
+      if (nameLen === 1) {
+        const code = xml.charCodeAt(nameStart)
+        if (code === REF_CODE) ref = xml.slice(valueStart, valueEnd)
+        else if (code === STYLE_CODE) sid = +xml.slice(valueStart, valueEnd)
+      }
+    }
+    if (ref !== null && Number.isInteger(sid) && sid >= 0 && sid < styleCount && hasStyle[sid]) {
+      out.set(ref, sid)
+    }
+    i = end + 1
+  }
+  return out
+}
+
+/** 解析 `<cols>`：列宽（字符宽度换算成像素，与旧逻辑一致） */
+function scanCols(xml: string): Array<[number, number]> {
+  const out: Array<[number, number]> = []
+  const open = xml.indexOf('<cols')
+  if (open < 0) return out
+  const close = xml.indexOf('</cols>', open)
+  const limit = close < 0 ? xml.length : close
+  let i = open + 5
+  while (i < limit) {
+    const at = xml.indexOf('<col ', i)
+    if (at < 0 || at >= limit) break
+    const end = xml.indexOf('>', at + 5)
+    if (end < 0 || end > limit) break
+    const tag = xml.slice(at, end + 1)
+    const min = attrIn(tag, 'min')
+    const max = attrIn(tag, 'max')
+    const width = attrIn(tag, 'width')
+    if (min !== null && width !== null) {
+      const px = +width * 7.5 + 5
+      if (px > 0) {
+        const from = Math.max(0, +min - 1)
+        const to = Math.min(max !== null ? +max - 1 : from, 4095)
+        for (let c = from; c <= to; c++) out.push([c, px])
+      }
+    }
+    i = end + 1
+  }
+  return out
+}
+
+/** 解析 `<row ht hidden>`：行高（磅 → 像素）与隐藏行 */
+function scanRows(xml: string): Array<[number, number]> {
+  const out: Array<[number, number]> = []
+  let i = 0
+  while (true) {
+    const at = xml.indexOf('<row ', i)
+    if (at < 0) break
+    const end = xml.indexOf('>', at + 5)
+    if (end < 0) break
+    const tag = xml.slice(at, end + 1)
+    const ref = attrIn(tag, 'r')
+    if (ref !== null) {
+      const row = +ref - 1
+      const height = attrIn(tag, 'ht')
+      if (height !== null) {
+        const px = (+height * 96) / 72
+        if (px > 0) out.push([row, px])
+      }
+      const hidden = attrIn(tag, 'hidden')
+      if (hidden === '1' || hidden === 'true') out.push([row, 8])
+    }
+    i = end + 1
+  }
+  return out
+}
+
 export function readXlsxExtras(bytes: Uint8Array | ArrayBuffer): Map<string, SheetExtras> {
   const result = new Map<string, SheetExtras>()
+  const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
   let files: Record<string, Uint8Array>
   try {
-    files = unzipSync(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))
+    files = unzipSync(raw, { filter: (file) => wantedEntry(file.name) })
   } catch {
     return result
   }
+  // 少数生成器的表路径不在 xl/worksheets/ 下：找不到时退回整包解压
+  let allFiles: Record<string, Uint8Array> | null = null
+  const sheetBytesOf = (path: string): Uint8Array | undefined => {
+    const hit = files[path]
+    if (hit) return hit
+    if (!allFiles) {
+      try {
+        allFiles = unzipSync(raw)
+      } catch {
+        allFiles = {}
+      }
+    }
+    return allFiles[path]
+  }
   const stylesXml = files['xl/styles.xml'] ? strFromU8(files['xl/styles.xml']) : ''
   const styles = buildStyles(stylesXml)
+  const hasStyle = styles.map((style) => Object.keys(style).length > 0)
   const workbookXml = files['xl/workbook.xml'] ? strFromU8(files['xl/workbook.xml']) : ''
   const relsXml = files['xl/_rels/workbook.xml.rels']
     ? strFromU8(files['xl/_rels/workbook.xml.rels'])
@@ -312,18 +484,12 @@ export function readXlsxExtras(bytes: Uint8Array | ArrayBuffer): Map<string, She
     if (!name) return
     const rid = attr(tag, 'r:id') ?? attr(tag, 'id')
     const path = (rid && relMap.get(rid)) || `xl/worksheets/sheet${index + 1}.xml`
-    const sheetBytes = files[path]
+    const sheetBytes = sheetBytesOf(path)
     if (!sheetBytes) return
     const sheetXml = strFromU8(sheetBytes)
-    const styleMap = new Map<string, CellStyle>()
-    for (const cell of sheetXml.matchAll(/<c\b[^>]*>/g)) {
-      const ref = attr(cell[0], 'r')
-      const sid = numAttr(cell[0], 's')
-      if (!ref || sid === null) continue
-      const style = styles[sid]
-      if (!style) continue
-      styleMap.set(ref, style)
-    }
+    const styleIds = scanStyleIds(sheetXml, styles.length, hasStyle)
+    const colWidths = scanCols(sheetXml)
+    const rowHeights = scanRows(sheetXml)
 
     let freezeRows = 0
     let freezeCols = 0
@@ -335,7 +501,14 @@ export function readXlsxExtras(bytes: Uint8Array | ArrayBuffer): Map<string, She
         freezeCols = Math.max(0, numAttr(pane, 'xSplit') ?? 0)
       }
     }
-    const extras: SheetExtras = { styles: styleMap, freezeRows, freezeCols }
+    const extras: SheetExtras = {
+      styleIds,
+      palette: styles,
+      colWidths,
+      rowHeights,
+      freezeRows,
+      freezeCols,
+    }
     result.set(name, extras)
     // 如果名称在 SheetJS 侧被清洗，仍能按序号兜底
     result.set(`__index__${index}`, extras)

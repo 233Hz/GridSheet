@@ -2,7 +2,7 @@ import { strToU8, zipSync } from 'fflate'
 import * as XLSX from 'xlsx'
 import type { EditorModel } from '../core/model'
 import { Workbook } from '../core/workbook'
-import { colLabel, MAX_COLS, MAX_ROWS } from '../core/types'
+import { colLabel, MAX_COLS, MAX_ROWS, parseA1Ref } from '../core/types'
 import type { Cell, CellStyle, NumberFormatId } from '../core/types'
 import { dateToSerial, mapExcelNumberFormat } from '../core/format'
 import { readXlsxExtras } from './xlsxStyles'
@@ -426,8 +426,6 @@ ${sheetEntries
 // 导入
 // ---------------------------------------------------------------------------
 
-const CELL_ADDR = /^([A-Z]{1,3})(\d{1,7})$/
-
 export interface XlsxSheetInfo {
   name: string
   rows: number
@@ -459,11 +457,13 @@ function sheetInfos(wb: XLSX.WorkBook, workbook: Workbook): XlsxSheetInfo[] {
 
 /** 解析 xlsx，返回完整工作簿与各工作表概要（导入前选择用） */
 export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
+  // 字体 / 填充 / 边框 / 数字格式全部由 readXlsxExtras 解析。
+  // cellStyles 仍必须打开：SheetJS 只有在打开它时才会保留「只有公式、没有缓存值」
+  // 的单元格（否则整格丢失），代价约 0.2s/60 万格。
   const wb = XLSX.read(data, {
     type: 'array',
     cellFormula: true,
     cellDates: false,
-    cellNF: true,
     cellStyles: true,
     cellText: false,
   })
@@ -478,6 +478,12 @@ export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
     styleCache.set(fmt, id)
     return id
   }
+  /** 调色板下标 → 工作簿样式 id（每个工作簿只 intern 一次，避免逐格拼样式字符串） */
+  let paletteIds: number[] | null = null
+  const paletteIdFor = (palette: CellStyle[], index: number): number => {
+    if (!paletteIds) paletteIds = palette.map((style) => workbook.styles.intern(style))
+    return paletteIds[index] ?? 0
+  }
 
   for (let sheetIndex = 0; sheetIndex < wb.SheetNames.length; sheetIndex++) {
     const name = wb.SheetNames[sheetIndex]
@@ -490,15 +496,15 @@ export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
     }
     if (!ws) continue
 
-    for (const key of Object.keys(ws)) {
-      if (key.startsWith('!')) continue
-      const match = CELL_ADDR.exec(key)
-      if (!match) continue
+    for (const key in ws) {
+      // 跳过 !ref / !merges / !cols / !rows 等元数据
+      if (key.charCodeAt(0) === 33) continue
+      const ref = parseA1Ref(key)
+      if (!ref) continue
+      const { r, c } = ref
+      if (r >= MAX_ROWS || c >= MAX_COLS) continue
       const src = ws[key] as XLSX.CellObject | undefined
       if (!src || src.t === undefined) continue
-      const r = parseInt(match[2], 10) - 1
-      const c = XLSX.utils.decode_cell(key)?.c ?? -1
-      if (r < 0 || r >= MAX_ROWS || c < 0 || c >= MAX_COLS) continue
 
       const cell: Cell = {}
       let formula: string | undefined
@@ -507,6 +513,10 @@ export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
 
       if (formula) {
         cell.f = formula
+        // 保留文件里的缓存结果：公式引擎后台同步完成前先用它显示
+        const cached = src.v
+        if (typeof cached === 'number') cell.v = cached
+        else if (typeof cached === 'string' || typeof cached === 'boolean') cell.v = cached
       } else if (src.t === 'n') {
         const v = typeof src.v === 'number' ? src.v : Number(src.v)
         if (Number.isFinite(v)) cell.v = v
@@ -526,11 +536,14 @@ export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
         if (cell.v === '') delete cell.v
       }
 
-      const parsedStyle = extras?.styles.get(key)
-      if (parsedStyle && Object.keys(parsedStyle).length) {
-        const merged: CellStyle = { ...parsedStyle }
-        if (!merged.numFmt && numFmt) merged.numFmt = numFmt
-        cell.s = workbook.styles.intern(merged)
+      const styleIndex = extras?.styleIds.get(key)
+      if (styleIndex !== undefined && extras) {
+        const base = extras.palette[styleIndex]
+        // 调色板里缺数字格式时用 SheetJS 的 z 兜底（少见）
+        cell.s =
+          numFmt && !base.numFmt
+            ? workbook.styles.intern({ ...base, numFmt })
+            : paletteIdFor(extras.palette, styleIndex)
       } else {
         const sid = styleIdFor(numFmt)
         if (sid !== undefined) cell.s = sid
@@ -541,12 +554,11 @@ export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
 
     // 只有样式、没有值的单元格（例如整块填色）也要保留
     if (extras) {
-      for (const [ref, style] of extras.styles) {
-        if (!Object.keys(style).length) continue
-        const decoded = XLSX.utils.decode_cell(ref)
-        if (decoded.r < 0 || decoded.c < 0 || decoded.r >= MAX_ROWS || decoded.c >= MAX_COLS) continue
-        if (sheet.get(decoded.r, decoded.c)) continue
-        sheet.setRaw(decoded.r, decoded.c, { s: workbook.styles.intern(style) })
+      for (const [ref, styleIndex] of extras.styleIds) {
+        const pos = parseA1Ref(ref)
+        if (!pos || pos.r >= MAX_ROWS || pos.c >= MAX_COLS) continue
+        if (sheet.has(pos.r, pos.c)) continue
+        sheet.setRaw(pos.r, pos.c, { s: paletteIdFor(extras.palette, styleIndex) })
       }
     }
 
@@ -559,22 +571,11 @@ export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
       )
     }
 
-    const cols = ws['!cols'] ?? []
-    for (let c = 0; c < cols.length && c < 4096; c++) {
-      const info = cols[c]
-      if (!info) continue
-      // 优先使用字符宽度换算，保证与本应用的默认列宽比例一致
-      const px = info.width
-        ? info.width * 7.5 + 5
-        : info.wpx ?? (info.wch ? info.wch * 7.5 + 5 : 0)
-      if (px > 0) sheet.colAxis.setSize(c, px)
-    }
-
-    const rows = ws['!rows'] ?? []
-    for (let r = 0; r < rows.length && r < 200_000; r++) {
-      const info = rows[r]
-      if (info?.hpt) sheet.rowAxis.setSize(r, (info.hpt * 96) / 72)
-      if (info?.hidden) sheet.rowAxis.setSize(r, 8)
+    // 列宽 / 行高 / 隐藏行由 readXlsxExtras 的同一次扫描提供（SheetJS 需要在
+    // cellStyles 打开时才给 !cols / !rows，这里不再依赖它）
+    if (extras) {
+      for (const [c, px] of extras.colWidths) sheet.colAxis.setSize(c, px)
+      for (const [r, px] of extras.rowHeights) sheet.rowAxis.setSize(r, px)
     }
   }
 

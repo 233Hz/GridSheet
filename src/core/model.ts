@@ -711,43 +711,69 @@ export class EditorModel {
   }
 
   setColWidth(col: number, width: number, auto = false): void {
+    this.setColWidths([col], width, auto)
+  }
+
+  /** 批量设置列宽：多选整列后拖动列宽时，所有选中列使用同一宽度，只产生一条历史记录 */
+  setColWidths(cols: number[], width: number, auto = false): void {
     const sheet = this.sheet
-    const before = sheet.colAxis.hasCustom(col) ? sheet.colAxis.size(col) : undefined
-    sheet.colAxis.setSize(col, width)
-    const after = sheet.colAxis.size(col)
-    if (before === after) return
+    const changes: Array<{ index: number; before: number; hadCustom: boolean }> = []
+    for (const col of new Set(cols)) {
+      const before = sheet.colAxis.size(col)
+      const hadCustom = sheet.colAxis.hasCustom(col)
+      sheet.colAxis.setSize(col, width)
+      if (sheet.colAxis.size(col) === before && sheet.colAxis.hasCustom(col) === hadCustom) {
+        continue
+      }
+      changes.push({ index: col, before, hadCustom })
+    }
+    if (!changes.length) return
+    const apply = (restore: boolean) => {
+      for (const change of changes) {
+        if (!restore) sheet.colAxis.setSize(change.index, width)
+        else if (change.hadCustom) sheet.colAxis.setSize(change.index, change.before)
+        else sheet.colAxis.resetSize(change.index)
+      }
+      this.bump()
+    }
     this.history.push({
       label: auto ? '自动列宽' : '调整列宽',
-      undo: () => {
-        if (before === undefined) sheet.colAxis.resetSize(col)
-        else sheet.colAxis.setSize(col, before)
-        this.bump()
-      },
-      redo: () => {
-        sheet.colAxis.setSize(col, after)
-        this.bump()
-      },
+      undo: () => apply(true),
+      redo: () => apply(false),
     })
     this.bump()
   }
 
   setRowHeight(row: number, height: number, auto = false): void {
+    this.setRowHeights([row], height, auto)
+  }
+
+  /** 批量设置行高：多选整行后拖动行高时，所有选中行使用同一高度，只产生一条历史记录 */
+  setRowHeights(rows: number[], height: number, auto = false): void {
     const sheet = this.sheet
-    const before = sheet.rowAxis.hasCustom(row) ? sheet.rowAxis.size(row) : undefined
-    sheet.rowAxis.setSize(row, height)
-    const after = sheet.rowAxis.size(row)
-    if (before === after) return
+    const changes: Array<{ index: number; before: number; hadCustom: boolean }> = []
+    for (const row of new Set(rows)) {
+      const before = sheet.rowAxis.size(row)
+      const hadCustom = sheet.rowAxis.hasCustom(row)
+      sheet.rowAxis.setSize(row, height)
+      if (sheet.rowAxis.size(row) === before && sheet.rowAxis.hasCustom(row) === hadCustom) {
+        continue
+      }
+      changes.push({ index: row, before, hadCustom })
+    }
+    if (!changes.length) return
+    const apply = (restore: boolean) => {
+      for (const change of changes) {
+        if (!restore) sheet.rowAxis.setSize(change.index, height)
+        else if (change.hadCustom) sheet.rowAxis.setSize(change.index, change.before)
+        else sheet.rowAxis.resetSize(change.index)
+      }
+      this.bump()
+    }
     this.history.push({
       label: auto ? '自动行高' : '调整行高',
-      undo: () => {
-        if (before === undefined) sheet.rowAxis.resetSize(row)
-        else sheet.rowAxis.setSize(row, before)
-        this.bump()
-      },
-      redo: () => {
-        sheet.rowAxis.setSize(row, after)
-        this.bump()
-      },
+      undo: () => apply(true),
+      redo: () => apply(false),
     })
     this.bump()
   }
@@ -923,7 +949,9 @@ export class EditorModel {
     const added = appendSheets(this.workbook, source, sheetIds)
     if (!added.length) return added
     for (const sheet of added) this.engine.registerSheet(sheet)
-    if (added.some((sheet) => this.engine.sheetHasFormula(sheet))) {
+    // 小规模公式直接算完，保持与旧行为一致；大批量交给调用方分块同步
+    const formulaCount = added.reduce((total, sheet) => total + sheet.formulaCount, 0)
+    if (formulaCount <= 5000 && added.some((sheet) => this.engine.sheetHasFormula(sheet))) {
       for (const sheet of added) this.engine.syncSheet(sheet)
     }
     this.documentChanged()
@@ -1102,6 +1130,36 @@ export class EditorModel {
     const sheets = this.formulaSyncSheets()
     if (!sheets.length) return
     for (const sheet of sheets) this.engine.syncSheet(sheet)
+    this.bump()
+  }
+
+  /** 工作簿里的公式总数（用于决定导入后是否需要分块同步） */
+  totalFormulaCount(): number {
+    let total = 0
+    for (const sheet of this.workbook.sheets) total += sheet.formulaCount
+    return total
+  }
+
+  /**
+   * 分块同步全部公式表：写入按区块进行，块间让出主线程，
+   * 避免大工作簿导入后一次性冻结主线程。
+   * 同步期间公式单元格显示文件里的缓存结果；文档发生改动会中止同步，
+   * 之后由常规编辑路径的 ensureAllSynced 整表兜底。
+   */
+  async syncAllFormulasAsync(
+    yieldToMain: () => Promise<void> = () =>
+      new Promise<void>((resolve) => setTimeout(resolve, 0)),
+  ): Promise<void> {
+    const sheets = this.formulaSyncSheets()
+    if (!sheets.length) return
+    const engine = this.engine
+    const seq = this.docSeq
+    const cancelled = () => this.engine !== engine || this.docSeq !== seq
+    for (const sheet of sheets) {
+      if (cancelled()) return
+      const done = await engine.syncSheetChunked(sheet, { yieldToMain, isCancelled: cancelled })
+      if (!done) return
+    }
     this.bump()
   }
 

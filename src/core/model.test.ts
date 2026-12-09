@@ -162,6 +162,57 @@ describe('结构操作', () => {
   })
 })
 
+describe('公式同步', () => {
+  it('引擎未同步时先用文件里的缓存结果', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: 2 })
+    sheet.setRaw(0, 1, { f: 'A1*10', v: 20 })
+    // 未同步：直接读缓存值，避免导入后公式列空白
+    expect(model.displayText(sheet, 0, 1)).toBe('20')
+    model.syncAllFormulas()
+    expect(model.displayText(sheet, 0, 1)).toBe('20')
+  })
+
+  it('分块同步与整表同步结果一致', async () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, { v: 100 })
+    for (let r = 1; r <= 120; r++) sheet.setRaw(r, 1, { f: `A1+${r}` })
+    expect(sheet.formulaCount).toBe(120)
+    let yields = 0
+    await model.syncAllFormulasAsync(async () => {
+      yields += 1
+    })
+    expect(yields).toBeGreaterThan(0)
+    expect(model.displayText(sheet, 1, 1)).toBe('101')
+    expect(model.displayText(sheet, 120, 1)).toBe('220')
+  })
+})
+
+describe('行列尺寸', () => {
+  it('批量设置列宽只产生一条撤销记录', () => {
+    const { model, sheet } = setup()
+    model.setColWidth(0, 120)
+    model.setColWidths([0, 1, 2], 200)
+    expect([0, 1, 2].map((c) => sheet.colAxis.size(c))).toEqual([200, 200, 200])
+    model.undo()
+    expect(sheet.colAxis.size(0)).toBe(120)
+    expect(sheet.colAxis.hasCustom(1)).toBe(false)
+    expect(sheet.colAxis.size(2)).toBe(sheet.colAxis.defaultSize)
+    model.redo()
+    expect([0, 1, 2].map((c) => sheet.colAxis.size(c))).toEqual([200, 200, 200])
+  })
+
+  it('批量设置行高同样只有一条撤销记录', () => {
+    const { model, sheet } = setup()
+    const defaultHeight = sheet.rowAxis.defaultSize
+    model.setRowHeights([1, 2, 3], 60)
+    expect([1, 2, 3].map((r) => sheet.rowAxis.size(r))).toEqual([60, 60, 60])
+    model.undo()
+    expect(sheet.rowAxis.size(1)).toBe(defaultHeight)
+    expect(sheet.rowAxis.hasCustom(1)).toBe(false)
+  })
+})
+
 describe('选区与统计', () => {
   it('计算求和与平均', () => {
     const { model, sheet } = setup()

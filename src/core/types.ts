@@ -169,6 +169,31 @@ export function cellLabel(r: number, c: number): string {
   return colLabel(c) + (r + 1)
 }
 
+/**
+ * 快速解析紧凑的 A1 地址（大写列字母 + 行号，不带 $）。
+ * 用于 xlsx 导入热路径，避免逐格正则与二次解析。
+ */
+export function parseA1Ref(ref: string): Pos | null {
+  const len = ref.length
+  if (len < 2 || len > 10) return null
+  let c = 0
+  let i = 0
+  for (; i < len; i++) {
+    const code = ref.charCodeAt(i)
+    if (code < 65 || code > 90) break
+    c = c * 26 + (code - 64)
+  }
+  if (i === 0 || i === len) return null
+  let r = 0
+  for (; i < len; i++) {
+    const code = ref.charCodeAt(i)
+    if (code < 48 || code > 57) return null
+    r = r * 10 + (code - 48)
+  }
+  if (r <= 0) return null
+  return { r: r - 1, c: c - 1 }
+}
+
 export function parseCellLabel(label: string): Pos | null {
   const m = /^\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$/.exec(label.trim())
   if (!m) return null
