@@ -21,6 +21,14 @@ export interface FormulaCellEntry {
 }
 
 /**
+ * 外部工作簿引用，例如 `[1]Item!A1` 或 `[Book.xlsx]Sheet!A1`。
+ * HyperFormula 不支持跨工作簿链接，这类公式保留 xlsx 缓存值，不参与重算。
+ */
+export function hasExternalFormulaRef(formula: string): boolean {
+  return /(?:'[^']*\[[^\]]+\][^']*'|\[[^\]]+\][^!'"<>]*?)!/.test(formula)
+}
+
+/**
  * 公式引擎接口。
  * 普通工作簿使用主线程的 HyperFormula；超大工作簿使用 Worker 实现，
  * 两者对 EditorModel 暴露相同的同步接口，计算结果的更新是异步的。
@@ -144,7 +152,11 @@ export class FormulaEngine implements FormulaEngineApi {
 
   private content(cell: Cell | null | undefined): RawCellContent {
     if (!cell) return null
-    if (cell.f !== undefined) return '=' + cell.f
+    if (cell.f !== undefined) {
+      // 外部工作簿链接无法在 HF 中求值，退回文件缓存值，避免 #ERROR!
+      if (hasExternalFormulaRef(cell.f)) return cell.v ?? null
+      return '=' + cell.f
+    }
     return cell.v ?? null
   }
 

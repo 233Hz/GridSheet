@@ -264,19 +264,27 @@ export class GridRenderer {
     const z = this.zoom
     const out: VisibleCol[] = []
     for (let c = 0; c < fc; c++) {
+      const size = axis.size(c)
+      if (size <= 0) continue
       const x = HEADER_WIDTH + axis.offset(c) * z
       if (x > this.width) break
-      out.push({ c, x, w: axis.size(c) * z })
+      out.push({ c, x, w: size * z })
     }
     const frozenEdge = HEADER_WIDTH + axis.offset(fc) * z
     let start = axis.indexAt(axis.offset(fc) + this.scrollX / z)
     if (start < fc) start = fc
-    for (let c = start; c < MAX_COLS; c++) {
+    let c = start
+    while (c < MAX_COLS) {
+      if (axis.size(c) <= 0) {
+        const next = axis.nextVisible(c)
+        if (next <= c || axis.size(next) <= 0) break
+        c = next
+      }
+      const w = axis.size(c) * z
       const x = HEADER_WIDTH + axis.offset(c) * z - this.scrollX
       if (x > this.width) break
-      const w = axis.size(c) * z
-      if (x + w <= frozenEdge + 0.5) continue
-      out.push({ c, x, w })
+      if (x + w > frozenEdge + 0.5) out.push({ c, x, w })
+      c++
     }
     return out
   }

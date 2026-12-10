@@ -5,6 +5,8 @@ import {
   Columns3,
   Copy,
   Eraser,
+  Eye,
+  EyeOff,
   Filter,
   GitCompare,
   Merge,
@@ -40,7 +42,7 @@ export function ContextMenu() {
   if (!menu) return null
 
   const width = 236
-  const height = 540
+  const height = 650
   const left = Math.max(8, Math.min(menu.x, window.innerWidth - width - 8))
   const top = Math.max(8, Math.min(menu.y, window.innerHeight - height - 8))
 
@@ -78,6 +80,11 @@ export function ContextMenu() {
       <div className="context-sep" />
       <Item icon={<Trash2 size={14} />} label="删除行" onClick={run(() => store.deleteRows())} />
       <Item icon={<Trash2 size={14} />} label="删除列" onClick={run(() => store.deleteCols())} />
+      <div className="context-sep" />
+      <Item icon={<EyeOff size={14} />} label="隐藏选中行" onClick={run(() => store.hideRows())} />
+      <Item icon={<EyeOff size={14} />} label="隐藏选中列" onClick={run(() => store.hideCols())} />
+      <Item icon={<Eye size={14} />} label="取消隐藏行" onClick={run(() => store.unhideRows())} />
+      <Item icon={<Eye size={14} />} label="取消隐藏列" onClick={run(() => store.unhideCols())} />
       <div className="context-sep" />
       <Item icon={<Eraser size={14} />} label="清除内容" shortcut="Delete" onClick={run(() => store.clearSelection(false))} />
       <Item icon={<Eraser size={14} />} label="清除格式" onClick={run(() => store.clearFormatting())} />

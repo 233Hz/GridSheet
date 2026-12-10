@@ -926,6 +926,7 @@ export class EditorModel {
     sheet.filterRange = normalized
     sheet.filterConditions.clear()
     sheet.rowAxis.clearHidden()
+    sheet.reapplyManualHidden()
     this.bump()
   }
 
@@ -941,12 +942,81 @@ export class EditorModel {
     this.applyFilters()
   }
 
+  /** 手动隐藏 / 取消隐藏行（筛选隐藏单独维护） */
+  setRowsHidden(rows: readonly number[], hidden: boolean): void {
+    const sheet = this.sheet
+    const changed: Array<{ r: number; before: boolean }> = []
+    for (const r of rows) {
+      if (!Number.isInteger(r) || r < 0 || r >= MAX_ROWS) continue
+      const before = sheet.rowAxis.isHidden(r)
+      if (before === hidden) continue
+      changed.push({ r, before })
+    }
+    if (!changed.length) return
+    const apply = (useBefore: boolean) => {
+      for (const item of changed) {
+        sheet.setManualRowHidden(item.r, useBefore ? item.before : hidden)
+      }
+    }
+    apply(false)
+    this.history.push({
+      label: hidden ? '隐藏行' : '取消隐藏行',
+      undo: () => {
+        apply(true)
+        this.documentChanged()
+        this.bump()
+      },
+      redo: () => {
+        apply(false)
+        this.documentChanged()
+        this.bump()
+      },
+    })
+    this.documentChanged()
+    this.bump()
+  }
+
+  /** 手动隐藏 / 取消隐藏列（筛选隐藏单独维护） */
+  setColsHidden(cols: readonly number[], hidden: boolean): void {
+    const sheet = this.sheet
+    const changed: Array<{ c: number; before: boolean }> = []
+    for (const c of cols) {
+      if (!Number.isInteger(c) || c < 0 || c >= MAX_COLS) continue
+      const before = sheet.colAxis.isHidden(c)
+      if (before === hidden) continue
+      changed.push({ c, before })
+    }
+    if (!changed.length) return
+    const apply = (useBefore: boolean) => {
+      for (const item of changed) {
+        sheet.setManualColHidden(item.c, useBefore ? item.before : hidden)
+      }
+    }
+    apply(false)
+    this.history.push({
+      label: hidden ? '隐藏列' : '取消隐藏列',
+      undo: () => {
+        apply(true)
+        this.documentChanged()
+        this.bump()
+      },
+      redo: () => {
+        apply(false)
+        this.documentChanged()
+        this.bump()
+      },
+    })
+    this.documentChanged()
+    this.bump()
+  }
+
   /** 根据筛选条件隐藏 / 显示数据行 */
   applyFilters(): void {
     const sheet = this.sheet
     const filter = sheet.filterRange
     sheet.rowAxis.clearHidden()
     if (!filter) {
+      sheet.reapplyManualHidden()
       this.bump()
       return
     }
@@ -962,6 +1032,7 @@ export class EditorModel {
         }
       }
     }
+    sheet.reapplyManualHidden()
     this.bump()
   }
 

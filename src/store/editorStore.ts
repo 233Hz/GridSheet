@@ -31,7 +31,7 @@ import { GridRenderer } from '../render/renderer'
 import { readGridTheme } from '../render/theme'
 import { AutoSaver } from '../persistence/autosave'
 import type { LoadedDocument, SaveState } from '../persistence/autosave'
-import { exportCSV as buildCSV, importCSV } from '../io/csv'
+import { decodeCsvBytes, exportCSV as buildCSV, importCSV } from '../io/csv'
 import { downloadFile } from '../io/download'
 import { XlsxImportSession, ImportCancelledError } from '../io/xlsxSession'
 import type { XlsxImportProgress } from '../io/xlsxSession'
@@ -208,6 +208,10 @@ export interface EditorState {
   insertCols: (where: 'left' | 'right') => void
   deleteRows: () => void
   deleteCols: () => void
+  hideRows: () => void
+  hideCols: () => void
+  unhideRows: () => void
+  unhideCols: () => void
   sortSelection: (asc: boolean) => void
   undo: () => void
   redo: () => void
@@ -1272,6 +1276,68 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       model.setSelection(model.selection.active.r, range.c1)
     },
 
+    hideRows: () => {
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      const count = range.r2 - range.r1 + 1
+      if (count > 100_000) {
+        notify('选中行数过多，最多隐藏 100,000 行')
+        return
+      }
+      const rows = Array.from({ length: count }, (_, i) => range.r1 + i)
+      model.setRowsHidden(rows, true)
+      notify(`已隐藏 ${count} 行`)
+    },
+
+    hideCols: () => {
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      const count = range.c2 - range.c1 + 1
+      if (count > 10_000) {
+        notify('选中列数过多，最多隐藏 10,000 列')
+        return
+      }
+      const cols = Array.from({ length: count }, (_, i) => range.c1 + i)
+      model.setColsHidden(cols, true)
+      notify(`已隐藏 ${count} 列`)
+    },
+
+    unhideRows: () => {
+      commitPending()
+      const model = getModel()
+      const sheet = model.sheet
+      const range = model.primaryRange
+      const selected = [...sheet.manualHiddenRows].filter(
+        (r) => r >= range.r1 && r <= range.r2,
+      )
+      const rows = selected.length ? selected : [...sheet.manualHiddenRows]
+      if (!rows.length) {
+        notify(sheet.rowAxis.hiddenCount ? '筛选隐藏的行请通过取消筛选恢复' : '当前没有隐藏行')
+        return
+      }
+      model.setRowsHidden(rows, false)
+      notify(`已取消隐藏 ${rows.length} 行`)
+    },
+
+    unhideCols: () => {
+      commitPending()
+      const model = getModel()
+      const sheet = model.sheet
+      const range = model.primaryRange
+      const selected = [...sheet.manualHiddenCols].filter(
+        (c) => c >= range.c1 && c <= range.c2,
+      )
+      const cols = selected.length ? selected : [...sheet.manualHiddenCols]
+      if (!cols.length) {
+        notify('当前没有隐藏列')
+        return
+      }
+      model.setColsHidden(cols, false)
+      notify(`已取消隐藏 ${cols.length} 列`)
+    },
+
     sortSelection: (asc) => {
       commitPending()
       const model = getModel()
@@ -1659,6 +1725,13 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const model = getModel()
       const from = model.sheet
       const target = model.workbook.sheetById(id)
+      if (target && id === model.activeSheetId) {
+        // 点击已经选中的工作表：保留当前选区、滚动位置和编辑状态，不要跳回 A1
+        if (get().formatPainter) set({ formatPainter: null })
+        set({ filterMenu: null, contextMenu: null })
+        rendererRef?.requestDraw()
+        return
+      }
       perfLog('switch: start', {
         from: from?.name,
         to: target?.name,
@@ -1831,7 +1904,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
           const entries: CsvImportEntry[] = []
           for (let index = 0; index < files.length; index++) {
             const file = files[index]
-            const text = await file.text()
+            const text = decodeCsvBytes(new Uint8Array(await file.arrayBuffer()))
             const baseName = file.name.replace(/\.[^.]+$/, '').trim() || `CSV ${index + 1}`
             const workbook = importCSV(text, baseName)
             const sheet = workbook.sheets[0]

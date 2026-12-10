@@ -59,6 +59,11 @@ export class Axis {
     return this.hidden.size
   }
 
+  /** 当前隐藏索引的只读集合（序列化 / 结构操作时复制） */
+  hiddenIndices(): ReadonlySet<number> {
+    return this.hidden
+  }
+
   /** 向后找到第一个可见索引（O(log n)，适合大段隐藏行） */
   nextVisible(index: number): number {
     let current = clamp(index, 0, this.count - 1)

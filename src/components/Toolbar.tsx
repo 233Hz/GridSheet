@@ -6,6 +6,7 @@ import {
   ArrowUpAZ,
   Bold,
   Eraser,
+  EyeOff,
   Filter,
   GitCompare,
   Italic,
@@ -184,6 +185,13 @@ export function Toolbar() {
         <Dropdown label="删除" icon={<Trash2 size={14} />} width={170}>
           <MenuItem label="删除选中行" onClick={() => store.deleteRows()} />
           <MenuItem label="删除选中列" onClick={() => store.deleteCols()} />
+        </Dropdown>
+        <Dropdown label="隐藏" icon={<EyeOff size={14} />} width={210}>
+          <MenuItem label="隐藏选中行" onClick={() => store.hideRows()} />
+          <MenuItem label="隐藏选中列" onClick={() => store.hideCols()} />
+          <MenuSeparator />
+          <MenuItem label="取消隐藏行" onClick={() => store.unhideRows()} />
+          <MenuItem label="取消隐藏列" onClick={() => store.unhideCols()} />
         </Dropdown>
       </div>
       <div className="tb-divider" />

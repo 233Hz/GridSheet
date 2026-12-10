@@ -31,6 +31,9 @@ export class Sheet {
   filterConditions = new Map<number, Set<string>>()
   rowAxis = new Axis(MAX_ROWS, DEFAULT_ROW_HEIGHT, MIN_ROW_HEIGHT)
   colAxis = new Axis(MAX_COLS, DEFAULT_COL_WIDTH, MIN_COL_WIDTH)
+  /** 用户手动隐藏 / 从文件导入的隐藏行、列（筛选产生的临时隐藏不在这里） */
+  manualHiddenRows = new Set<number>()
+  manualHiddenCols = new Set<number>()
 
   private mergeIndex = new Map<number, Range>()
   private maxRow = -1
@@ -51,6 +54,28 @@ export class Sheet {
     this.filterRange = null
     this.filterConditions.clear()
     this.rowAxis.clearHidden()
+    this.reapplyManualHidden()
+  }
+
+  /** 手动 / 导入的隐藏状态；与筛选隐藏分开维护 */
+  setManualRowHidden(index: number, hidden: boolean): void {
+    if (!Number.isInteger(index) || index < 0 || index >= this.rowAxis.count) return
+    if (hidden) this.manualHiddenRows.add(index)
+    else this.manualHiddenRows.delete(index)
+    this.rowAxis.setHidden(index, hidden)
+  }
+
+  setManualColHidden(index: number, hidden: boolean): void {
+    if (!Number.isInteger(index) || index < 0 || index >= this.colAxis.count) return
+    if (hidden) this.manualHiddenCols.add(index)
+    else this.manualHiddenCols.delete(index)
+    this.colAxis.setHidden(index, hidden)
+  }
+
+  /** 筛选会先清空全部隐藏，再重新隐藏命中行；最后恢复手动隐藏 */
+  reapplyManualHidden(): void {
+    for (const r of this.manualHiddenRows) this.rowAxis.setHidden(r, true)
+    for (const c of this.manualHiddenCols) this.colAxis.setHidden(c, true)
   }
 
   get(r: number, c: number): Cell | undefined {
@@ -188,6 +213,7 @@ export class Sheet {
     }
     this.cells = nextCells
     this.rowAxis = this.cloneAxisShifted(this.rowAxis, at, count, false)
+    this.manualHiddenRows = shiftHiddenSet(this.manualHiddenRows, at, count, false)
     this.shiftMerges('row', at, count, false)
     this.boundsDirty = true
   }
@@ -205,6 +231,7 @@ export class Sheet {
     }
     this.cells = nextCells
     this.rowAxis = this.cloneAxisShifted(this.rowAxis, at, count, true)
+    this.manualHiddenRows = shiftHiddenSet(this.manualHiddenRows, at, count, true)
     this.shiftMerges('row', at, count, true)
     this.boundsDirty = true
     return removed
@@ -219,6 +246,7 @@ export class Sheet {
     }
     this.cells = nextCells
     this.colAxis = this.cloneAxisShifted(this.colAxis, at, count, false)
+    this.manualHiddenCols = shiftHiddenSet(this.manualHiddenCols, at, count, false)
     this.shiftMerges('col', at, count, false)
     this.boundsDirty = true
   }
@@ -236,6 +264,7 @@ export class Sheet {
     }
     this.cells = nextCells
     this.colAxis = this.cloneAxisShifted(this.colAxis, at, count, true)
+    this.manualHiddenCols = shiftHiddenSet(this.manualHiddenCols, at, count, true)
     this.shiftMerges('col', at, count, true)
     this.boundsDirty = true
     return removed
@@ -253,6 +282,14 @@ export class Sheet {
       }
     }
     next.load(entries)
+    for (const index of axis.hiddenIndices()) {
+      if (isDelete) {
+        if (index < at) next.setHidden(index, true)
+        else if (index >= at + count) next.setHidden(index - count, true)
+      } else {
+        next.setHidden(index >= at ? index + count : index, true)
+      }
+    }
     return next
   }
 
@@ -355,6 +392,24 @@ export class Sheet {
 
 export function rangeIntersects(a: Range, b: Range): boolean {
   return !(a.r2 < b.r1 || a.r1 > b.r2 || a.c2 < b.c1 || a.c1 > b.c2)
+}
+
+function shiftHiddenSet(
+  source: ReadonlySet<number>,
+  at: number,
+  count: number,
+  isDelete: boolean,
+): Set<number> {
+  const next = new Set<number>()
+  for (const index of source) {
+    if (isDelete) {
+      if (index < at) next.add(index)
+      else if (index >= at + count) next.add(index - count)
+    } else {
+      next.add(index >= at ? index + count : index)
+    }
+  }
+  return next
 }
 
 export function clampRangeToSheet(range: Range): Range {

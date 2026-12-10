@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { unzipSync } from 'fflate'
+import * as XLSX from 'xlsx'
 import { Workbook } from '../core/workbook'
 import { EditorModel } from '../core/model'
 import { key, parseA1Ref } from '../core/types'
@@ -195,5 +196,38 @@ describe('xlsx 导出 / 导入', () => {
     expect(rebuilt.sheets.map((sheet) => sheet.name)).toEqual(['B'])
     expect(rebuilt.sheets[0].get(0, 0)?.v).toBe(3)
     expect(rebuilt.sheets[0].colAxis.size(1)).toBe(220)
+  })
+
+  it('导入时保留隐藏行和隐藏列', () => {
+    const source = XLSX.utils.book_new()
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['A', 'B'],
+      [1, 2],
+      [3, 4],
+    ])
+    ws['!rows'] = [{ hidden: true }]
+    ws['!cols'] = [{ hidden: true }, { width: 20 }]
+    XLSX.utils.book_append_sheet(source, ws, '隐藏表')
+    const bytes = XLSX.write(source, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer
+
+    const imported = importXlsx(bytes)
+    const sheet = imported.sheets[0]
+    expect(sheet.rowAxis.isHidden(0)).toBe(true)
+    expect(sheet.colAxis.isHidden(0)).toBe(true)
+    expect(sheet.manualHiddenRows.has(0)).toBe(true)
+    expect(sheet.manualHiddenCols.has(0)).toBe(true)
+    expect(sheet.get(2, 1)?.v).toBe(4)
+
+    const columnar = parseXlsxColumnar(bytes)
+    expect(columnar.sheets[0].hiddenRows).toContain(0)
+    expect(columnar.sheets[0].hiddenCols).toContain(0)
+    const rebuilt = workbookFromColumnar(columnar)
+    expect(rebuilt.sheets[0].rowAxis.isHidden(0)).toBe(true)
+    expect(rebuilt.sheets[0].colAxis.isHidden(0)).toBe(true)
+
+    const exported = exportXlsx(new EditorModel(imported))
+    const again = importXlsx(exported)
+    expect(again.sheets[0].rowAxis.isHidden(0)).toBe(true)
+    expect(again.sheets[0].colAxis.isHidden(0)).toBe(true)
   })
 })

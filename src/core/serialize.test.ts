@@ -24,6 +24,8 @@ describe('序列化 / 反序列化', () => {
     sheet.freezeCols = 1
     sheet.colAxis.setSize(1, 180)
     sheet.rowAxis.setSize(0, 44)
+    sheet.setManualRowHidden(2, true)
+    sheet.setManualColHidden(0, true)
     const model = new EditorModel(workbook)
 
     const doc = serializeWorkbook(workbook, sheet.id)
@@ -39,6 +41,10 @@ describe('序列化 / 反序列化', () => {
     expect(restored.freezeCols).toBe(1)
     expect(restored.colAxis.size(1)).toBe(180)
     expect(restored.rowAxis.size(0)).toBe(44)
+    expect(restored.rowAxis.isHidden(2)).toBe(true)
+    expect(restored.colAxis.isHidden(0)).toBe(true)
+    expect(restored.manualHiddenRows.has(2)).toBe(true)
+    expect(restored.manualHiddenCols.has(0)).toBe(true)
     const restoredStyle = restoredWorkbook.styles.get(restored.get(0, 0)?.s)
     expect(restoredStyle.bold).toBe(true)
     expect(restoredStyle.numFmt).toBe('percent')

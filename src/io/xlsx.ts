@@ -274,6 +274,9 @@ function buildSheetXml(
   for (const [r] of sheet.rowAxis.overrides) {
     if (!byRow.has(r)) byRow.set(r, [])
   }
+  for (const r of sheet.manualHiddenRows) {
+    if (!byRow.has(r)) byRow.set(r, [])
+  }
 
   const rowXml: string[] = []
   const rowIndices = [...byRow.keys()].sort((a, b) => a - b)
@@ -284,6 +287,7 @@ function buildSheetXml(
     if (height) {
       rowAttrs.push(`ht="${height.toFixed(2)}"`, 'customHeight="1"')
     }
+    if (sheet.manualHiddenRows.has(r)) rowAttrs.push('hidden="1"')
     if (!cells.length) {
       rowXml.push(`<row ${rowAttrs.join(' ')}/>`)
       continue
@@ -327,9 +331,16 @@ function buildSheetXml(
   }
 
   const cols: string[] = []
+  const hiddenCols = new Set<number>()
   for (const [c, width] of sheet.colAxis.overridesIn()) {
     const w = Math.max(1, (width - 5) / 7.5)
-    cols.push(`<col min="${c + 1}" max="${c + 1}" width="${w.toFixed(2)}" customWidth="1"/>`)
+    const hidden = sheet.manualHiddenCols.has(c) ? ' hidden="1"' : ''
+    cols.push(`<col min="${c + 1}" max="${c + 1}" width="${w.toFixed(2)}" customWidth="1"${hidden}/>`)
+    hiddenCols.add(c)
+  }
+  for (const c of sheet.manualHiddenCols) {
+    if (hiddenCols.has(c)) continue
+    cols.push(`<col min="${c + 1}" max="${c + 1}" hidden="1"/>`)
   }
 
   const merges = sheet.merges
@@ -455,6 +466,8 @@ const READ_OPTIONS: XLSX.ParsingOptions = {
 interface SheetSizes {
   colWidths: Array<[number, number]>
   rowHeights: Array<[number, number]>
+  hiddenCols: number[]
+  hiddenRows: number[]
 }
 
 /**
@@ -463,11 +476,13 @@ interface SheetSizes {
  */
 function sizesFromSheet(ws: XLSX.WorkSheet): SheetSizes {
   const colWidths: Array<[number, number]> = []
+  const hiddenCols: number[] = []
   const rows: Array<[number, number]> = []
+  const hiddenRows: number[] = []
   const cols = ws['!cols'] as Array<XLSX.ColInfo | undefined> | undefined
   if (cols) {
     for (let c = 0; c < cols.length; c++) {
-      const info = cols[c] as unknown as { width?: number; wpx?: number } | undefined
+      const info = cols[c] as unknown as { width?: number; wpx?: number; hidden?: boolean } | undefined
       if (!info) continue
       const width =
         typeof info.width === 'number'
@@ -476,6 +491,7 @@ function sizesFromSheet(ws: XLSX.WorkSheet): SheetSizes {
             ? (info.wpx - 5) / 7.5
             : undefined
       if (typeof width === 'number' && width > 0) colWidths.push([c, width * 7.5 + 5])
+      if (info.hidden) hiddenCols.push(c)
     }
   }
   const rowInfos = ws['!rows'] as Array<XLSX.RowInfo | undefined> | undefined
@@ -492,10 +508,10 @@ function sizesFromSheet(ws: XLSX.WorkSheet): SheetSizes {
             ? (info.hpx * 72) / 96
             : undefined
       if (typeof hpt === 'number' && hpt > 0) rows.push([r, (hpt * 96) / 72])
-      if (info.hidden) rows.push([r, 8])
+      if (info.hidden) hiddenRows.push(r)
     }
   }
-  return { colWidths, rowHeights: rows }
+  return { colWidths, rowHeights: rows, hiddenCols, hiddenRows }
 }
 
 export interface ColumnarParseProgress {
@@ -787,6 +803,8 @@ export function parseXlsxColumnar(
       merges,
       colWidths: sizes.colWidths.length ? sizes.colWidths : (extrasForSheet?.colWidths ?? []),
       rowHeights: sizes.rowHeights.length ? sizes.rowHeights : (extrasForSheet?.rowHeights ?? []),
+      hiddenRows: sizes.hiddenRows.length ? sizes.hiddenRows : (extrasForSheet?.hiddenRows ?? []),
+      hiddenCols: sizes.hiddenCols.length ? sizes.hiddenCols : (extrasForSheet?.hiddenCols ?? []),
     })
     report(1)
   }
@@ -816,6 +834,8 @@ function emptyColumnarSheet(name: string, extras: SheetExtras | undefined): Colu
     merges: [],
     colWidths: extras?.colWidths ?? [],
     rowHeights: extras?.rowHeights ?? [],
+    hiddenRows: extras?.hiddenRows ?? [],
+    hiddenCols: extras?.hiddenCols ?? [],
   }
 }
 

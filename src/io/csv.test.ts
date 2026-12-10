@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Workbook } from '../core/workbook'
 import { EditorModel } from '../core/model'
-import { exportCSV, importCSV } from './csv'
+import { decodeCsvBytes, exportCSV, importCSV } from './csv'
 
 describe('CSV 导入 / 导出', () => {
   it('导出时转义逗号、引号与换行', () => {
@@ -40,5 +40,22 @@ describe('CSV 导入 / 导出', () => {
   it('按传入名称命名导入的工作表', () => {
     const workbook = importCSV('id,name\n1,alpha', '订单明细')
     expect(workbook.sheets[0].name).toBe('订单明细')
+  })
+
+  it('识别 UTF-8 BOM、UTF-16 与 GBK 编码', () => {
+    const utf8 = new TextEncoder().encode('名称,数量\n中文,1')
+    expect(decodeCsvBytes(new Uint8Array([0xef, 0xbb, 0xbf, ...utf8]))).toBe('名称,数量\n中文,1')
+
+    const utf16Bytes = [0xff, 0xfe]
+    const utf16Text = '名称,数量\n中文,1'
+    for (let i = 0; i < utf16Text.length; i++) {
+      const code = utf16Text.charCodeAt(i)
+      utf16Bytes.push(code & 0xff, code >> 8)
+    }
+    expect(decodeCsvBytes(new Uint8Array(utf16Bytes))).toBe(utf16Text)
+
+    // “中文” 的 GBK 字节
+    const gbk = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4])
+    expect(decodeCsvBytes(gbk)).toBe('中文')
   })
 })

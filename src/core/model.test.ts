@@ -186,9 +186,33 @@ describe('公式同步', () => {
     expect(model.displayText(sheet, 1, 1)).toBe('101')
     expect(model.displayText(sheet, 120, 1)).toBe('220')
   })
+
+  it('外部工作簿引用保留缓存值，不显示 #ERROR!', () => {
+    const { model, sheet } = setup()
+    sheet.setRaw(0, 0, {
+      f: 'VLOOKUP(N8,[1]Item!$B$8:$I$1330,4,0)&-AV8',
+      v: '缓存结果',
+    })
+    sheet.setRaw(0, 1, { f: 'A1&"!"' })
+    model.syncAllFormulas()
+    expect(model.displayText(sheet, 0, 0)).toBe('缓存结果')
+    expect(model.displayText(sheet, 0, 1)).toBe('缓存结果!')
+  })
 })
 
 describe('行列尺寸', () => {
+  it('隐藏与取消隐藏行、列可撤销', () => {
+    const { model, sheet } = setup()
+    model.setRowsHidden([1, 2], true)
+    expect(sheet.rowAxis.isHidden(1)).toBe(true)
+    expect(sheet.rowAxis.isHidden(2)).toBe(true)
+    model.undo()
+    expect(sheet.rowAxis.isHidden(1)).toBe(false)
+    model.setColsHidden([0], true)
+    expect(sheet.colAxis.isHidden(0)).toBe(true)
+    model.setColsHidden([0], false)
+    expect(sheet.colAxis.isHidden(0)).toBe(false)
+  })
   it('批量设置列宽只产生一条撤销记录', () => {
     const { model, sheet } = setup()
     model.setColWidth(0, 120)

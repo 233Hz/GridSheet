@@ -13,6 +13,9 @@ export interface SerializedSheet {
   merges: Array<[number, number, number, number]>
   colWidths: Array<[number, number]>
   rowHeights: Array<[number, number]>
+  /** 手动 / 导入的隐藏行、列（筛选临时隐藏不写入存档） */
+  hiddenRows?: number[]
+  hiddenCols?: number[]
 }
 
 export interface SerializedLinkSide {
@@ -72,6 +75,8 @@ export function serializeWorkbook(workbook: Workbook, activeSheetId: string): Se
       merges: sheet.merges.map((m) => [m.r1, m.c1, m.r2, m.c2] as [number, number, number, number]),
       colWidths: sheet.colAxis.overridesIn(),
       rowHeights: sheet.rowAxis.overridesIn(),
+      hiddenRows: [...sheet.manualHiddenRows].sort((a, b) => a - b),
+      hiddenCols: [...sheet.manualHiddenCols].sort((a, b) => a - b),
     }
   })
   return {
@@ -114,6 +119,8 @@ export function workbookFromDoc(
     }
     if (data.colWidths?.length) sheet.colAxis.load(data.colWidths)
     if (data.rowHeights?.length) sheet.rowAxis.load(data.rowHeights)
+    for (const r of data.hiddenRows ?? []) sheet.setManualRowHidden(r, true)
+    for (const c of data.hiddenCols ?? []) sheet.setManualColHidden(c, true)
   }
   if (!workbook.sheets.length) workbook.addSheet()
 
@@ -285,8 +292,10 @@ export async function encodeWorkbookAsync(
         await yieldToMain()
       }
       const merges = JSON.stringify(sheet.merges.map((m) => [m.r1, m.c1, m.r2, m.c2]))
+      const hiddenRows = JSON.stringify([...sheet.manualHiddenRows].sort((a, b) => a - b))
+      const hiddenCols = JSON.stringify([...sheet.manualHiddenCols].sort((a, b) => a - b))
       await push(
-        `],"merges":${merges},"colWidths":${JSON.stringify(sheet.colAxis.overridesIn())},"rowHeights":${JSON.stringify(sheet.rowAxis.overridesIn())}}`,
+        `],"merges":${merges},"colWidths":${JSON.stringify(sheet.colAxis.overridesIn())},"rowHeights":${JSON.stringify(sheet.rowAxis.overridesIn())},"hiddenRows":${hiddenRows},"hiddenCols":${hiddenCols}}`,
       )
       await yieldToMain()
       perfLogDuration('autosave.encode: sheet', sheetStart, {

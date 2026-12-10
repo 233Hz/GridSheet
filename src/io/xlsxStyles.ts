@@ -19,8 +19,11 @@ export interface SheetExtras {
   palette: CellStyle[]
   /** 列宽（列序号, 像素） */
   colWidths: Array<[number, number]>
-  /** 行高（行序号, 像素；隐藏行按 8px 处理，与旧行为一致） */
+  /** 行高（行序号, 像素） */
   rowHeights: Array<[number, number]>
+  /** 隐藏列 / 行 */
+  hiddenCols: number[]
+  hiddenRows: number[]
   freezeRows: number
   freezeCols: number
 }
@@ -408,11 +411,12 @@ function scanStyleIds(xml: string, styleCount: number, hasStyle: boolean[]): Map
   return out
 }
 
-/** 解析 `<cols>`：列宽（字符宽度换算成像素，与旧逻辑一致） */
-function scanCols(xml: string): Array<[number, number]> {
-  const out: Array<[number, number]> = []
+/** 解析 `<cols>`：列宽（字符宽度换算成像素，与旧逻辑一致）与隐藏列 */
+function scanCols(xml: string): { colWidths: Array<[number, number]>; hiddenCols: number[] } {
+  const colWidths: Array<[number, number]> = []
+  const hiddenCols: number[] = []
   const open = xml.indexOf('<cols')
-  if (open < 0) return out
+  if (open < 0) return { colWidths, hiddenCols }
   const close = xml.indexOf('</cols>', open)
   const limit = close < 0 ? xml.length : close
   let i = open + 5
@@ -425,22 +429,29 @@ function scanCols(xml: string): Array<[number, number]> {
     const min = attrIn(tag, 'min')
     const max = attrIn(tag, 'max')
     const width = attrIn(tag, 'width')
-    if (min !== null && width !== null) {
-      const px = +width * 7.5 + 5
-      if (px > 0) {
-        const from = Math.max(0, +min - 1)
-        const to = Math.min(max !== null ? +max - 1 : from, 4095)
-        for (let c = from; c <= to; c++) out.push([c, px])
+    if (min !== null) {
+      const from = Math.max(0, +min - 1)
+      const to = Math.min(max !== null ? +max - 1 : from, 4095)
+      if (width !== null) {
+        const px = +width * 7.5 + 5
+        if (px > 0) {
+          for (let c = from; c <= to; c++) colWidths.push([c, px])
+        }
+      }
+      const hidden = attrIn(tag, 'hidden')
+      if (hidden === '1' || hidden === 'true') {
+        for (let c = from; c <= to; c++) hiddenCols.push(c)
       }
     }
     i = end + 1
   }
-  return out
+  return { colWidths, hiddenCols }
 }
 
 /** 解析 `<row ht hidden>`：行高（磅 → 像素）与隐藏行 */
-function scanRows(xml: string): Array<[number, number]> {
-  const out: Array<[number, number]> = []
+function scanRows(xml: string): { rowHeights: Array<[number, number]>; hiddenRows: number[] } {
+  const rowHeights: Array<[number, number]> = []
+  const hiddenRows: number[] = []
   let i = 0
   while (true) {
     const at = xml.indexOf('<row ', i)
@@ -454,14 +465,14 @@ function scanRows(xml: string): Array<[number, number]> {
       const height = attrIn(tag, 'ht')
       if (height !== null) {
         const px = (+height * 96) / 72
-        if (px > 0) out.push([row, px])
+        if (px > 0) rowHeights.push([row, px])
       }
       const hidden = attrIn(tag, 'hidden')
-      if (hidden === '1' || hidden === 'true') out.push([row, 8])
+      if (hidden === '1' || hidden === 'true') hiddenRows.push(row)
     }
     i = end + 1
   }
-  return out
+  return { rowHeights, hiddenRows }
 }
 
 export interface ReadXlsxExtrasOptions {
@@ -540,8 +551,10 @@ export function readXlsxExtras(
     if (!sheetBytes) return
     const sheetXml = strFromU8(sheetBytes)
     const styleIds = scanStyleIds(sheetXml, styles.length, hasStyle)
-    const colWidths = options.scanSizes === false ? [] : scanCols(sheetXml)
-    const rowHeights = options.scanSizes === false ? [] : scanRows(sheetXml)
+    const colSizes =
+      options.scanSizes === false ? { colWidths: [], hiddenCols: [] } : scanCols(sheetXml)
+    const rowSizes =
+      options.scanSizes === false ? { rowHeights: [], hiddenRows: [] } : scanRows(sheetXml)
 
     let freezeRows = 0
     let freezeCols = 0
@@ -556,8 +569,10 @@ export function readXlsxExtras(
     const extras: SheetExtras = {
       styleIds,
       palette: styles,
-      colWidths,
-      rowHeights,
+      colWidths: colSizes.colWidths,
+      rowHeights: rowSizes.rowHeights,
+      hiddenCols: colSizes.hiddenCols,
+      hiddenRows: rowSizes.hiddenRows,
       freezeRows,
       freezeCols,
     }

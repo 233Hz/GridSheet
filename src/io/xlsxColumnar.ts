@@ -40,6 +40,8 @@ export interface ColumnarSheetData {
   merges: Array<[number, number, number, number]>
   colWidths: Array<[number, number]>
   rowHeights: Array<[number, number]>
+  hiddenRows: number[]
+  hiddenCols: number[]
 }
 
 export interface ColumnarWorkbookData {
@@ -84,6 +86,8 @@ function addSheet(workbook: Workbook, data: ColumnarSheetData): void {
   if (data.rowHeights.length) {
     for (const [r, px] of data.rowHeights) sheet.rowAxis.setSize(r, px)
   }
+  for (const r of data.hiddenRows) sheet.setManualRowHidden(r, true)
+  for (const c of data.hiddenCols) sheet.setManualColHidden(c, true)
 }
 
 /** 同步重建（测试与旧代码路径用） */
@@ -156,6 +160,8 @@ export async function workbookFromColumnarAsync(
     if (sheetData.rowHeights.length) {
       for (const [r, px] of sheetData.rowHeights) sheet.rowAxis.setSize(r, px)
     }
+    for (const r of sheetData.hiddenRows) sheet.setManualRowHidden(r, true)
+    for (const c of sheetData.hiddenCols) sheet.setManualColHidden(c, true)
   }
   if (!workbook.sheets.length) workbook.addSheet()
   options.onProgress?.(1)

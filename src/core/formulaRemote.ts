@@ -3,7 +3,7 @@ import { MAX_COLS } from './types'
 import type { Sheet } from './sheet'
 import type { Workbook } from './workbook'
 import type { ComputedCell, FormulaCellEntry, FormulaEngineApi } from './formula'
-import { FormulaEngine } from './formula'
+import { FormulaEngine, hasExternalFormulaRef } from './formula'
 import type { FormulaFunction } from './formulaSuggest'
 import { createMainThreadYielder } from './schedule'
 import { perfLog, perfLogDuration, perfNow } from './perfLog'
@@ -33,7 +33,10 @@ export function canUseFormulaWorker(): boolean {
 
 function cellContent(cell: Cell | null): FormulaCellUpdate['content'] {
   if (!cell) return null
-  if (cell.f !== undefined) return '=' + cell.f
+  if (cell.f !== undefined) {
+    if (hasExternalFormulaRef(cell.f)) return cell.v ?? null
+    return '=' + cell.f
+  }
   return cell.v ?? null
 }
 
@@ -267,7 +270,14 @@ export class RemoteFormulaEngine implements FormulaEngineApi {
       }
       let seen = 0
       for (const [k, cell] of sheet.cells) {
-        if (cell.f === undefined && (cell.v === undefined || cell.v === null)) continue
+        const externalFormula = cell.f !== undefined && hasExternalFormulaRef(cell.f)
+        if (
+          cell.f === undefined
+            ? cell.v === undefined || cell.v === null
+            : externalFormula && (cell.v === undefined || cell.v === null)
+        ) {
+          continue
+        }
         const r = Math.floor(k / MAX_COLS)
         const c = k % MAX_COLS
         rows.push(r)
@@ -275,7 +285,7 @@ export class RemoteFormulaEngine implements FormulaEngineApi {
         let tag = 0
         let valueId = -1
         let formulaId = -1
-        if (cell.f !== undefined) {
+        if (cell.f !== undefined && !externalFormula) {
           formulaId = internFormula(cell.f)
         } else if (typeof cell.v === 'number') {
           tag = FORMULA_TAG_NUMBER

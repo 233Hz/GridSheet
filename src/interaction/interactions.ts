@@ -569,6 +569,20 @@ export class EditorInteractions {
     return [row]
   }
 
+  /** 当前选区是否包含整行（用于右键保留多行选择） */
+  private isRowInSelection(row: number): boolean {
+    return getModel().selection.ranges.some(
+      (range) => range.c1 === 0 && range.c2 === MAX_COLS - 1 && row >= range.r1 && row <= range.r2,
+    )
+  }
+
+  /** 当前选区是否包含整列（用于右键保留多列选择） */
+  private isColInSelection(col: number): boolean {
+    return getModel().selection.ranges.some(
+      (range) => range.r1 === 0 && range.r2 === MAX_ROWS - 1 && col >= range.c1 && col <= range.c2,
+    )
+  }
+
   private handleDoubleClick(e: MouseEvent): void {
     const { x, y } = this.local(e)
     const store = useEditorStore.getState()
@@ -612,11 +626,15 @@ export class EditorInteractions {
     e.preventDefault()
     const { x, y } = this.local(e)
     const hit = this.renderer.hitTest(x, y)
+    const model = getModel()
     if (hit.kind === 'body') {
-      const model = getModel()
       if (!model.isSelected(hit.r, hit.c)) {
         model.setSelection(hit.r, hit.c)
       }
+    } else if (hit.kind === 'rowHeader') {
+      if (!this.isRowInSelection(hit.r)) model.selectRows(hit.r, hit.r)
+    } else if (hit.kind === 'colHeader') {
+      if (!this.isColInSelection(hit.c)) model.selectCols(hit.c, hit.c)
     }
     useEditorStore.getState().openContextMenu(e.clientX, e.clientY)
   }
