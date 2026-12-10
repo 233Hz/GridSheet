@@ -17,6 +17,9 @@ import { useEditorStore } from './store/editorStore'
 export default function App() {
   const toast = useEditorStore((state) => state.toast)
   const loading = useEditorStore((state) => state.loading)
+  const loadingProgress = useEditorStore((state) => state.loadingProgress)
+  const loadingCancelable = useEditorStore((state) => state.loadingCancelable)
+  const cancelLoading = useEditorStore((state) => state.cancelLoading)
 
   useEffect(() => {
     const closeMenu = (event: PointerEvent) => {
@@ -75,7 +78,28 @@ export default function App() {
         <div className="loading-overlay">
           <div className="loading-card">
             <span className="spinner" />
-            {loading}
+            <div className="loading-body">
+              <span>{loading}</span>
+              {loadingProgress !== null ? (
+                <div
+                  className="loading-progress"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(loadingProgress * 100)}
+                >
+                  <div
+                    className="loading-progress-fill"
+                    style={{ width: `${Math.round(loadingProgress * 100)}%` }}
+                  />
+                </div>
+              ) : null}
+            </div>
+            {loadingCancelable ? (
+              <button type="button" className="btn" onClick={cancelLoading}>
+                取消
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}

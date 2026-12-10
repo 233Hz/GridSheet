@@ -4,6 +4,7 @@ import { EditorInteractions } from '../interaction/interactions'
 import { getModel, setRenderer, useEditorStore } from '../store/editorStore'
 import { readGridTheme } from '../render/theme'
 import { parseFormulaRefs } from '../core/references'
+import { perfLog, perfNow } from '../core/perfLog'
 import { CellEditor } from './CellEditor'
 
 export function GridSurface() {
@@ -33,7 +34,11 @@ export function GridSurface() {
     let theme = useEditorStore.getState().theme
     let findSource: Array<{ sheetId: string; r: number; c: number }> | null = null
     let findSheetId = ''
+    let lastActiveSheetId = model.activeSheetId
     const unsubscribe = useEditorStore.subscribe((state) => {
+      const subStart = perfNow()
+      const activeChanged = model.activeSheetId !== lastActiveSheetId
+      lastActiveSheetId = model.activeSheetId
       if (state.theme !== theme) {
         theme = state.theme
         renderer.setTheme(readGridTheme())
@@ -47,6 +52,7 @@ export function GridSurface() {
         ? parseFormulaRefs(formula)
         : []
       // 结果数组不变时（仅切换 index）不重复过滤几十万条匹配
+      const findStart = perfNow()
       const findMatches = state.find.open ? state.find.matches : null
       if (findMatches !== findSource || model.activeSheetId !== findSheetId) {
         findSource = findMatches
@@ -58,6 +64,8 @@ export function GridSurface() {
                 .map((match) => ({ r: match.r, c: match.c }))
             : []
       }
+      const findMs = perfNow() - findStart
+      const diffStart = perfNow()
       renderer.diffCells =
         state.compare && state.compare.open
           ? state.compare.diffs.flatMap((diff) => {
@@ -72,12 +80,33 @@ export function GridSurface() {
               return cells
             })
           : []
+      const diffMs = perfNow() - diffStart
+      const linkStart = perfNow()
       renderer.linkRanges = model.workbook.links
         .flatMap((link) => [link.a, link.b])
         .filter((side) => side.sheetId === model.activeSheetId)
         .map((side) => ({ r1: side.r1, c1: side.col, r2: side.r2, c2: side.col }))
+      const linkMs = perfNow() - linkStart
+      const clampStart = perfNow()
       renderer.clampScroll()
+      const clampMs = perfNow() - clampStart
       renderer.requestDraw()
+      const totalMs = perfNow() - subStart
+      if (activeChanged || totalMs >= 8 || findMs >= 4 || clampMs >= 4) {
+        perfLog('grid subscription', {
+          sheet: model.sheet.name,
+          activeChanged,
+          findMatches: findMatches?.length ?? 0,
+          findCells: renderer.findCells.length,
+          diffs: renderer.diffCells.length,
+          links: renderer.linkRanges.length,
+          findMs: Math.round(findMs * 10) / 10,
+          diffMs: Math.round(diffMs * 10) / 10,
+          linkMs: Math.round(linkMs * 10) / 10,
+          clampMs: Math.round(clampMs * 10) / 10,
+          totalMs: Math.round(totalMs * 10) / 10,
+        })
+      }
     })
 
     requestAnimationFrame(() => canvas.focus())

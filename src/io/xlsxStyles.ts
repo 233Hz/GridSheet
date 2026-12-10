@@ -1,6 +1,8 @@
 import { strFromU8, unzipSync } from 'fflate'
 import type { BorderSide, BorderStyle, Borders, CellStyle } from '../core/types'
+import { key, MAX_COLS, MAX_ROWS } from '../core/types'
 import { mapExcelNumberFormat } from '../core/format'
+import { readWorkbookParts } from './xlsxZip'
 
 /**
  * 轻量 xlsx 样式读取器。
@@ -11,8 +13,8 @@ import { mapExcelNumberFormat } from '../core/format'
  */
 
 export interface SheetExtras {
-  /** 单元格地址（A1 形式）→ 样式调色板下标 */
-  styleIds: Map<string, number>
+  /** 单元格数字键（row * MAX_COLS + col）→ 样式调色板下标 */
+  styleIds: Map<number, number>
   /** 工作簿级样式调色板，下标即 styleIds 的值（对象在单元格之间共享） */
   palette: CellStyle[]
   /** 列宽（列序号, 像素） */
@@ -331,12 +333,12 @@ function attrIn(tag: string, name: string): string | null {
 }
 
 /**
- * 扫描工作表 XML，记录「单元格地址 → 样式下标」。
- * 只处理带 s 属性且样式非空白的单元格：单遍定位 `<c` 标签，标签内只用字符码
+ * 扫描工作表 XML，记录「单元格数字键 → 样式下标」。
+ * 只处理带 s 属性且样式非空白的单元格：单遍定位 `<c` 标签，标签内用字符码
  * 提取 r / s 两个属性，不额外创建标签字符串（60 万格可省掉 60 万次 slice）。
  */
-function scanStyleIds(xml: string, styleCount: number, hasStyle: boolean[]): Map<string, number> {
-  const out = new Map<string, number>()
+function scanStyleIds(xml: string, styleCount: number, hasStyle: boolean[]): Map<number, number> {
+  const out = new Map<number, number>()
   let i = 0
   while (true) {
     const open = xml.indexOf('<c', i)
@@ -349,7 +351,8 @@ function scanStyleIds(xml: string, styleCount: number, hasStyle: boolean[]): Map
     }
     const end = xml.indexOf('>', open + 3)
     if (end < 0) break
-    let ref: string | null = null
+    let refStart = -1
+    let refEnd = -1
     let sid = -1
     let p = open + 3
     while (p < end) {
@@ -372,12 +375,33 @@ function scanStyleIds(xml: string, styleCount: number, hasStyle: boolean[]): Map
       p = valueEnd + 1
       if (nameLen === 1) {
         const code = xml.charCodeAt(nameStart)
-        if (code === REF_CODE) ref = xml.slice(valueStart, valueEnd)
-        else if (code === STYLE_CODE) sid = +xml.slice(valueStart, valueEnd)
+        if (code === REF_CODE) {
+          refStart = valueStart
+          refEnd = valueEnd
+        } else if (code === STYLE_CODE) sid = +xml.slice(valueStart, valueEnd)
       }
     }
-    if (ref !== null && Number.isInteger(sid) && sid >= 0 && sid < styleCount && hasStyle[sid]) {
-      out.set(ref, sid)
+    if (refStart >= 0 && Number.isInteger(sid) && sid >= 0 && sid < styleCount && hasStyle[sid]) {
+      // 直接解析 A1 地址为数字键，避免为每个单元格创建字符串
+      let c = 0
+      let p = refStart
+      for (; p < refEnd; p++) {
+        const code = xml.charCodeAt(p)
+        if (code < 65 || code > 90) break
+        c = c * 26 + (code - 64)
+      }
+      let r = 0
+      for (; p < refEnd; p++) {
+        const code = xml.charCodeAt(p)
+        if (code < 48 || code > 57) {
+          r = 0
+          break
+        }
+        r = r * 10 + (code - 48)
+      }
+      if (r > 0 && r <= MAX_ROWS && c > 0 && c <= MAX_COLS) {
+        out.set(key(r - 1, c - 1), sid)
+      }
     }
     i = end + 1
   }
@@ -440,12 +464,39 @@ function scanRows(xml: string): Array<[number, number]> {
   return out
 }
 
-export function readXlsxExtras(bytes: Uint8Array | ArrayBuffer): Map<string, SheetExtras> {
+export interface ReadXlsxExtrasOptions {
+  /** 只扫描这些工作表（用于两段式导入的第二段） */
+  names?: readonly string[]
+  /** 跳过列宽 / 行高扫描（调用方改用 SheetJS 的 !cols / !rows） */
+  scanSizes?: boolean
+}
+
+export function readXlsxExtras(
+  bytes: Uint8Array | ArrayBuffer,
+  options: ReadXlsxExtrasOptions = {},
+): Map<string, SheetExtras> {
   const result = new Map<string, SheetExtras>()
   const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+  const wanted = options.names?.length ? new Set(options.names) : null
+  let keepPaths: Set<string> | null = null
+  if (wanted) {
+    const parts = readWorkbookParts(raw)
+    if (parts) {
+      keepPaths = new Set(
+        parts.sheets.filter((sheet) => wanted.has(sheet.name)).map((sheet) => sheet.path),
+      )
+    }
+  }
   let files: Record<string, Uint8Array>
   try {
-    files = unzipSync(raw, { filter: (file) => wantedEntry(file.name) })
+    files = unzipSync(raw, {
+      filter: (file) => {
+        if (!wantedEntry(file.name)) return false
+        if (!wanted || !keepPaths) return true
+        // 选中表以外的工作表不再解压（这是第二段最大的省时点）
+        return !/(^|\/)worksheets\/[^/]+\.xml$/.test(file.name) || keepPaths.has(file.name)
+      },
+    })
   } catch {
     return result
   }
@@ -482,14 +533,15 @@ export function readXlsxExtras(bytes: Uint8Array | ArrayBuffer): Map<string, She
   sheetTags.forEach((tag, index) => {
     const name = attr(tag, 'name')
     if (!name) return
+    if (wanted && !wanted.has(name)) return
     const rid = attr(tag, 'r:id') ?? attr(tag, 'id')
     const path = (rid && relMap.get(rid)) || `xl/worksheets/sheet${index + 1}.xml`
     const sheetBytes = sheetBytesOf(path)
     if (!sheetBytes) return
     const sheetXml = strFromU8(sheetBytes)
     const styleIds = scanStyleIds(sheetXml, styles.length, hasStyle)
-    const colWidths = scanCols(sheetXml)
-    const rowHeights = scanRows(sheetXml)
+    const colWidths = options.scanSizes === false ? [] : scanCols(sheetXml)
+    const rowHeights = options.scanSizes === false ? [] : scanRows(sheetXml)
 
     let freezeRows = 0
     let freezeCols = 0
@@ -510,8 +562,8 @@ export function readXlsxExtras(bytes: Uint8Array | ArrayBuffer): Map<string, She
       freezeCols,
     }
     result.set(name, extras)
-    // 如果名称在 SheetJS 侧被清洗，仍能按序号兜底
-    result.set(`__index__${index}`, extras)
+    // 如果名称在 SheetJS 侧被清洗，仍能按序号兜底（只在未筛选工作表时有效）
+    if (!wanted) result.set(`__index__${index}`, extras)
   })
   return result
 }

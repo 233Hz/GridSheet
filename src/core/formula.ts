@@ -5,6 +5,7 @@ import { MAX_COLS, MAX_ROWS } from '../core/types'
 import type { Sheet } from './sheet'
 import { buildFormulaFunctions } from './formulaSuggest'
 import type { FormulaFunction } from './formulaSuggest'
+import { perfLog, perfLogDuration, perfLogIfSlow, perfNow } from './perfLog'
 
 export interface ComputedCell {
   value: CellValue
@@ -12,6 +13,39 @@ export interface ComputedCell {
 }
 
 const EMPTY_COMPUTED: ComputedCell = { value: null, error: null }
+
+export interface FormulaCellEntry {
+  r: number
+  c: number
+  cell: Cell | null
+}
+
+/**
+ * 公式引擎接口。
+ * 普通工作簿使用主线程的 HyperFormula；超大工作簿使用 Worker 实现，
+ * 两者对 EditorModel 暴露相同的同步接口，计算结果的更新是异步的。
+ */
+export interface FormulaEngineApi {
+  readonly isRemote: boolean
+  readonly isCalculating: boolean
+  functions(): FormulaFunction[]
+  hasSheet(sheet: Sheet): boolean
+  registerSheet(sheet: Sheet): void
+  unregisterSheet(sheet: Sheet): void
+  markDirty(sheet: Sheet): void
+  isDirty(sheet: Sheet): boolean
+  setCells(sheet: Sheet, entries: FormulaCellEntry[]): void
+  syncSheet(sheet: Sheet): void
+  syncSheetChunked(
+    sheet: Sheet,
+    options: { yieldToMain: () => Promise<void>; isCancelled?: () => boolean },
+  ): Promise<boolean>
+  ensureSynced(sheet: Sheet): void
+  sheetHasFormula(sheet: Sheet): boolean
+  getComputed(sheet: Sheet, r: number, c: number, cell: Cell | undefined): ComputedCell
+  renameSheet(sheet: Sheet, name: string): void
+  destroy(): void
+}
 
 /**
  * HyperFormula 适配层。
@@ -22,8 +56,10 @@ const EMPTY_COMPUTED: ComputedCell = { value: null, error: null }
  * - 大表批量导入 / 压测时先标记 dirty，避免一次性装载百万单元格；
  *   真正需要公式时（或空闲时）再整体同步。
  */
-export class FormulaEngine {
+export class FormulaEngine implements FormulaEngineApi {
   readonly hf: HyperFormula
+  readonly isRemote = false
+  readonly isCalculating = false
   private sheetIds = new Map<string, number>()
   private dirty = new Set<string>()
   private cache = new Map<number, ComputedCell>()
@@ -150,6 +186,7 @@ export class FormulaEngine {
 
   /** 批量同步：一次性重建整张表内容 */
   syncSheet(sheet: Sheet): void {
+    const syncStart = perfNow()
     this.registerSheet(sheet)
     const id = this.hfId(sheet)
     if (id === null) return
@@ -183,6 +220,13 @@ export class FormulaEngine {
     }
     this.dirty.delete(sheet.id)
     this.clearCache()
+    perfLogIfSlow('formula.syncSheet', syncStart, 20, {
+      sheet: sheet.name,
+      cells: sheet.cells.size,
+      rows,
+      cols,
+      formulas: sheet.formulaCount,
+    })
   }
 
   /**
@@ -195,6 +239,7 @@ export class FormulaEngine {
     sheet: Sheet,
     options: { yieldToMain: () => Promise<void>; isCancelled?: () => boolean },
   ): Promise<boolean> {
+    const syncStart = perfNow()
     this.registerSheet(sheet)
     const id = this.hfId(sheet)
     if (id === null) return true
@@ -204,6 +249,16 @@ export class FormulaEngine {
     const cols = Math.max(1, maxCol + 1)
     // 每块约 6000 个单元格（实测约 50–60ms），列多时自动减少行数
     const rowsPerBlock = Math.max(1, Math.min(1000, Math.floor(6000 / cols)))
+    perfLog('formula.syncChunked: start', {
+      sheet: sheet.name,
+      rows,
+      cols,
+      cells: sheet.cells.size,
+      formulas: sheet.formulaCount,
+      rowsPerBlock,
+    })
+    let blocks = 0
+    let maxBlockMs = 0
     try {
       for (let start = 0; start < rows; start += rowsPerBlock) {
         const end = Math.min(start + rowsPerBlock, rows)
@@ -216,11 +271,41 @@ export class FormulaEngine {
           }
           matrix[r - start] = row
         }
+        const blockStart = perfNow()
         this.hf.setCellContents({ sheet: id, row: start, col: 0 }, matrix)
+        const blockMs = perfNow() - blockStart
+        blocks += 1
+        if (blockMs > maxBlockMs) maxBlockMs = blockMs
+        if (blockMs >= 30) {
+          perfLog('formula.syncChunked: block', {
+            sheet: sheet.name,
+            rowStart: start,
+            rowEnd: end - 1,
+            cells: (end - start) * cols,
+            ms: Math.round(blockMs * 10) / 10,
+            formulas: sheet.formulaCount,
+          })
+        }
         // 同步过程中若表格已被整表同步（dirty 被清除）或被取消，立即停止
-        if (!this.dirty.has(sheet.id) || options.isCancelled?.()) return false
+        if (!this.dirty.has(sheet.id) || options.isCancelled?.()) {
+          perfLog('formula.syncChunked: cancelled', {
+            sheet: sheet.name,
+            afterBlocks: blocks,
+            maxBlockMs: Math.round(maxBlockMs * 10) / 10,
+            ms: Math.round((perfNow() - syncStart) * 10) / 10,
+          })
+          return false
+        }
         await options.yieldToMain()
-        if (!this.dirty.has(sheet.id) || options.isCancelled?.()) return false
+        if (!this.dirty.has(sheet.id) || options.isCancelled?.()) {
+          perfLog('formula.syncChunked: cancelled', {
+            sheet: sheet.name,
+            afterBlocks: blocks,
+            maxBlockMs: Math.round(maxBlockMs * 10) / 10,
+            ms: Math.round((perfNow() - syncStart) * 10) / 10,
+          })
+          return false
+        }
       }
     } catch (err) {
       console.warn('[formula] syncSheetChunked failed，退回整表同步', err)
@@ -229,6 +314,15 @@ export class FormulaEngine {
     }
     this.dirty.delete(sheet.id)
     this.clearCache()
+    perfLogDuration('formula.syncChunked: done', syncStart, {
+      sheet: sheet.name,
+      rows,
+      cols,
+      blocks,
+      maxBlockMs: Math.round(maxBlockMs * 10) / 10,
+      cells: sheet.cells.size,
+      formulas: sheet.formulaCount,
+    })
     return true
   }
 

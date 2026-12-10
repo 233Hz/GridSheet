@@ -25,6 +25,7 @@ import {
 } from '../core/clipboard'
 import { mergeStyle } from '../core/style'
 import { createMainThreadYielder } from '../core/schedule'
+import { perfLog, perfLogDuration, perfLogIfSlow, perfNow } from '../core/perfLog'
 import { parseInput } from '../core/format'
 import { GridRenderer } from '../render/renderer'
 import { readGridTheme } from '../render/theme'
@@ -32,9 +33,10 @@ import { AutoSaver } from '../persistence/autosave'
 import type { LoadedDocument, SaveState } from '../persistence/autosave'
 import { exportCSV as buildCSV, importCSV } from '../io/csv'
 import { downloadFile } from '../io/download'
-import type { XlsxSheetInfo } from '../io/xlsx'
-import type { SerializedDoc } from '../core/serialize'
-import { serializeWorkbook, workbookFromDoc } from '../core/serialize'
+import { XlsxImportSession, ImportCancelledError } from '../io/xlsxSession'
+import type { XlsxImportProgress } from '../io/xlsxSession'
+import type { ColumnarWorkbookData } from '../io/xlsxColumnar'
+import { workbookFromColumnarAsync } from '../io/xlsxColumnar'
 import { appendSheets } from '../core/merge'
 
 export type ThemeName = 'light' | 'dark'
@@ -120,14 +122,10 @@ interface CsvImportEntry extends ImportItem {
   sheetId: string
 }
 
-/** 由 Web Worker 解析完成后回传的 xlsx 数据（JSON 字符串避免大量对象克隆） */
-interface XlsxImportData {
-  json: string
-  sheets: XlsxSheetInfo[]
-}
+/** 由 Web Worker 解析完成后回传的列式数据（TypedArray 已转移，不走 JSON） */
 
 type PendingImport =
-  | { kind: 'xlsx'; data: XlsxImportData }
+  | { kind: 'xlsx'; session: XlsxImportSession }
   | { kind: 'csv'; entries: CsvImportEntry[] }
 
 export interface EditorState {
@@ -140,6 +138,9 @@ export interface EditorState {
   edit: EditSession | null
   saveState: SaveState
   loading: string | null
+  /** 0..1，null 表示不确定进度 */
+  loadingProgress: number | null
+  loadingCancelable: boolean
   toast: { id: number; text: string } | null
   find: FindState
   contextMenu: { x: number; y: number } | null
@@ -253,6 +254,7 @@ export interface EditorState {
   setImportAppend: (append: boolean) => void
   confirmImport: () => void
   closeImportDialog: () => void
+  cancelLoading: () => void
   exportXlsxFile: () => void
   exportCsvFile: () => void
   saveNow: () => void
@@ -283,6 +285,10 @@ let clipboardFallback = false
 let autosaveSuspended = false
 /** 已解析但尚未确认导入的文件（选择工作表期间暂存） */
 let pendingImport: PendingImport | null = null
+/** 当前 xlsx 导入会话（用于取消 / 关闭时终止 Worker） */
+let activeXlsxSession: XlsxImportSession | null = null
+/** 解析第一段（读取工作表列表）的取消信号 */
+let xlsxAbort: AbortController | null = null
 /** 用于忽略过期的 xlsx 异步解析结果 */
 let xlsxImportToken = 0
 /** 当前编辑框内的选区，供点击单元格插入引用时使用 */
@@ -417,54 +423,14 @@ function fileStamp(): string {
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`
 }
 
-/** xlsx 解析放到 Worker，避免 SheetJS 解析大文件时阻塞主线程 */
-function parseXlsxInWorker(buffer: ArrayBuffer): Promise<XlsxImportData> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('../io/xlsxParse.worker.ts', import.meta.url), {
-      type: 'module',
-    })
-    const timer = setTimeout(() => {
-      worker.terminate()
-      reject(new Error('xlsx 解析超时'))
-    }, 180_000)
-    const cleanup = () => {
-      clearTimeout(timer)
-      worker.terminate()
-    }
-    worker.onmessage = (event) => {
-      const data = event.data as Partial<XlsxImportData> & { error?: string }
-      cleanup()
-      if (data.error || !data.json || !data.sheets) {
-        reject(new Error(data.error ?? 'xlsx 解析失败'))
-        return
-      }
-      resolve({ json: data.json, sheets: data.sheets })
-    }
-    worker.onerror = (event) => {
-      cleanup()
-      reject(new Error(event.message || 'xlsx Worker 异常'))
-    }
-    // 不使用 transfer，Worker 失败时主线程还能用同一份 buffer 回退解析
-    worker.postMessage(buffer)
-  })
+function formatProgress(label: string, ratio: number | null): string {
+  if (ratio === null) return label
+  return `${label} ${Math.max(0, Math.min(100, Math.round(ratio * 100)))}%`
 }
 
-async function parseXlsxBuffer(buffer: ArrayBuffer): Promise<XlsxImportData> {
-  if (typeof Worker !== 'undefined') {
-    try {
-      return await parseXlsxInWorker(buffer)
-    } catch (err) {
-      console.warn('[xlsx] Worker 解析失败，回退到主线程', err)
-    }
-  }
-  const { parseXlsx } = await import('../io/xlsx')
-  const parsed = parseXlsx(buffer)
-  return {
-    json: JSON.stringify(
-      serializeWorkbook(parsed.workbook, parsed.workbook.sheets[0]?.id ?? ''),
-    ),
-    sheets: parsed.sheets,
-  }
+function disposeXlsxSession(session: XlsxImportSession | null): void {
+  session?.dispose()
+  if (session && activeXlsxSession === session) activeXlsxSession = null
 }
 
 export const useEditorStore = create<EditorState>()((set, get) => {
@@ -533,6 +499,13 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
     const model = getModel()
     const sheet = model.sheet
+    const scanStart = perfNow()
+    perfLog('find: start', {
+      sheet: sheet.name,
+      query: find.query,
+      cells: sheet.cells.size,
+      delay,
+    })
     const needle = find.caseSensitive ? find.query : find.query.toLowerCase()
     const iterator = sheet.cells.entries()
     const matches: Array<{ sheetId: string; r: number; c: number }> = []
@@ -559,6 +532,12 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         return
       }
       set({ find: { ...latest, matches, index: 0, searching: false } })
+      perfLogDuration('find: done', scanStart, {
+        sheet: sheet.name,
+        query: find.query,
+        matches: matches.length,
+        cells: sheet.cells.size,
+      })
       if (matches.length) {
         const index =
           preferredIndex === null
@@ -667,9 +646,16 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     const count = model.totalFormulaCount()
     if (count === 0) return
     if (count <= 5000) {
+      const start = perfNow()
       model.syncAllFormulas()
+      perfLogIfSlow('formula.foreground sync', start, 20, { count, active: model.sheet.name })
       return
     }
+    perfLog('formula.background: scheduled', {
+      count,
+      active: model.sheet.name,
+      delayMs: 150,
+    })
     setTimeout(() => {
       void model.syncAllFormulasAsync(yieldToMain).then(() => {
         if (getModel() === model) rendererRef?.requestDraw()
@@ -710,6 +696,29 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     if (options.message) notify(options.message)
   }
 
+  const importSource = (source: Workbook, dialog: ImportDialogState) => {
+    if (dialog.append) {
+      const ids = source.sheets.map((sheet) => sheet.id)
+      const added = getModel().appendWorkbook(source, ids)
+      if (!added.length) {
+        notify('没有可追加的工作表')
+        return
+      }
+      getModel().setActiveSheet(added[0].id)
+      rendererRef?.setScroll(0, 0)
+      scheduleFormulaSync(getModel())
+      notify(`已追加 ${added.length} 个工作表`)
+      return
+    }
+    if (!source.sheets.length) {
+      notify('没有可导入的工作表')
+      return
+    }
+    adopt(source, {
+      message: `已导入 ${dialog.title} · ${source.sheets.length} 个工作表`,
+    })
+  }
+
   return {
     rev: 0,
     ready: false,
@@ -720,6 +729,8 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     edit: null,
     saveState: 'idle',
     loading: null,
+    loadingProgress: null,
+    loadingCancelable: false,
     toast: null,
     find: {
       open: false,
@@ -1644,24 +1655,68 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     },
 
     selectSheet: (id) => {
-      if (get().edit) get().commitEdit('none')
+      const switchStart = perfNow()
+      const model = getModel()
+      const from = model.sheet
+      const target = model.workbook.sheetById(id)
+      perfLog('switch: start', {
+        from: from?.name,
+        to: target?.name,
+        cells: target?.cells.size ?? 0,
+        formulas: target?.formulaCount ?? 0,
+        hiddenRows: target?.rowAxis.hiddenCount ?? 0,
+        findOpen: get().find.open,
+        findMatches: get().find.matches.length,
+        compareOpen: Boolean(get().compare?.open),
+        links: model.workbook.links.length,
+      })
+      if (get().edit) {
+        const commitStart = perfNow()
+        get().commitEdit('none')
+        perfLogIfSlow('switch: commitEdit', commitStart, 2)
+      }
       if (get().formatPainter) set({ formatPainter: null })
       // 跨表对比保留：切到对比涉及的另一张表时继续显示差异
       const compare = get().compare
       const keepCompare =
         compare && (compare.aSheetId === id || compare.bSheetId === id) ? compare : null
       set({ filterMenu: null, compare: keepCompare })
-      getModel().setActiveSheet(id)
+      const setActiveStart = perfNow()
+      model.setActiveSheet(id)
+      perfLogIfSlow('switch: model.setActiveSheet', setActiveStart, 2, {
+        to: model.sheet.name,
+        cells: model.sheet.cells.size,
+      })
+      const scrollStart = perfNow()
       rendererRef?.setScroll(0, 0)
+      perfLogIfSlow('switch: setScroll', scrollStart, 2)
       const find = get().find
-      if (find.open && find.query) startFindScan(find, 0)
+      if (find.open && find.query) {
+        const findStart = perfNow()
+        startFindScan(find, 0)
+        perfLogIfSlow('switch: find rescan', findStart, 1, {
+          sheet: model.sheet.name,
+          previousMatches: find.matches.length,
+        })
+      }
+      perfLogDuration('switch: done(sync)', switchStart, {
+        to: model.sheet.name,
+        cells: model.sheet.cells.size,
+        hiddenRows: model.sheet.rowAxis.hiddenCount,
+      })
+      requestAnimationFrame(() => {
+        perfLog('switch: first frame after', {
+          to: model.sheet.name,
+          sinceStartMs: Math.round(perfNow() - switchStart),
+        })
+      })
     },
 
     // ------------------------------------------------------------------ 文件
 
     newBlank: () => {
       commitPending()
-      set({ loading: '正在新建工作簿…' })
+      set({ loading: '正在新建工作簿…', loadingProgress: null, loadingCancelable: false })
       setTimeout(() => {
         try {
           adopt(new Workbook(true), { message: '已新建空白工作簿' })
@@ -1673,7 +1728,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
     loadSample: () => {
       commitPending()
-      set({ loading: '正在载入示例…' })
+      set({ loading: '正在载入示例…', loadingProgress: null, loadingCancelable: false })
       setTimeout(() => {
         try {
           adopt(createSampleWorkbook(), { message: '已载入示例工作簿' })
@@ -1684,7 +1739,11 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     },
 
     generateBenchmark: () => {
-      set({ loading: '正在生成 200,000 行 × 6 列测试数据…' })
+      set({
+        loading: '正在生成 200,000 行 × 6 列测试数据…',
+        loadingProgress: null,
+        loadingCancelable: false,
+      })
       setTimeout(() => {
         try {
           const wb = createBenchmarkWorkbook(200_000)
@@ -1698,23 +1757,45 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     openXlsxBuffer: (buffer, fileName) => {
       commitPending()
       const token = ++xlsxImportToken
-      set({ loading: `正在解析 ${fileName}…` })
+      disposeXlsxSession(activeXlsxSession)
+      pendingImport = null
+      xlsxAbort?.abort()
+      const controller = new AbortController()
+      xlsxAbort = controller
+      set({
+        loading: `正在读取 ${fileName}…`,
+        loadingProgress: null,
+        loadingCancelable: true,
+        importDialog: null,
+      })
       setTimeout(async () => {
+        let session: XlsxImportSession | null = null
         try {
-          const data = await parseXlsxBuffer(buffer)
-          if (token !== xlsxImportToken) return
-          pendingImport = { kind: 'xlsx', data }
+          session = await XlsxImportSession.open(buffer, controller.signal, (progress) => {
+            if (token !== xlsxImportToken) return
+            set({
+              loading: formatProgress(`正在解析 ${progress.sheet || fileName}…`, progress.ratio),
+              loadingProgress: progress.ratio,
+              loadingCancelable: true,
+            })
+          })
+          if (token !== xlsxImportToken) {
+            session.dispose()
+            return
+          }
+          activeXlsxSession = session
+          pendingImport = { kind: 'xlsx', session }
           set({
             importDialog: {
               title: fileName,
               kind: 'xlsx',
-              items: data.sheets.map((sheet) => ({
+              items: session.sheets.map((sheet) => ({
                 key: sheet.name,
                 name: sheet.name,
                 rows: sheet.rows,
                 cols: sheet.cols,
               })),
-              selected: data.sheets.map((sheet) => sheet.name),
+              selected: session.sheets.map((sheet) => sheet.name),
               append: false,
             },
             contextMenu: null,
@@ -1722,12 +1803,20 @@ export const useEditorStore = create<EditorState>()((set, get) => {
             compare: null,
             compareDraft: null,
             filterMenu: null,
+            loading: null,
+            loadingProgress: null,
+            loadingCancelable: false,
           })
         } catch (err) {
+          session?.dispose()
+          if (err instanceof ImportCancelledError) return
           console.error(err)
           if (token === xlsxImportToken) notify('文件解析失败，仅支持 .xlsx 格式')
         } finally {
-          if (token === xlsxImportToken) set({ loading: null })
+          if (xlsxAbort === controller) xlsxAbort = null
+          if (token === xlsxImportToken) {
+            set({ loading: null, loadingProgress: null, loadingCancelable: false })
+          }
         }
       }, 30)
     },
@@ -1736,7 +1825,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       commitPending()
       if (!files.length) return
       const title = files.length === 1 ? files[0].name : `${files.length} 个 CSV 文件`
-      set({ loading: `正在解析 ${title}…` })
+      set({ loading: `正在解析 ${title}…`, loadingProgress: null, loadingCancelable: false })
       setTimeout(async () => {
         try {
           const entries: CsvImportEntry[] = []
@@ -1810,65 +1899,99 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const dialog = get().importDialog
       const pending = pendingImport
       if (!dialog || !pending || !dialog.selected.length) return
-      pendingImport = null
-      set({ importDialog: null })
-
       const selected = new Set(dialog.selected)
-      let source: Workbook
-      if (pending.kind === 'xlsx') {
-        const names = new Set(
-          dialog.items.filter((item) => selected.has(item.key)).map((item) => item.name),
-        )
-        let doc: SerializedDoc
-        try {
-          doc = JSON.parse(pending.data.json) as SerializedDoc
-        } catch {
-          notify('xlsx 数据已损坏，无法导入')
-          return
-        }
-        source = workbookFromDoc(doc, names)
-      } else {
-        source = new Workbook(false)
+
+      if (pending.kind === 'csv') {
+        pendingImport = null
+        set({ importDialog: null })
+        const source = new Workbook(false)
         for (const entry of pending.entries) {
           if (!selected.has(entry.key)) continue
           appendSheets(source, entry.workbook, [entry.sheetId])
         }
-      }
-
-      if (dialog.append) {
-        const ids =
-          pending.kind === 'xlsx'
-            ? source.sheets.filter((sheet) => selected.has(sheet.name)).map((sheet) => sheet.id)
-            : source.sheets.map((sheet) => sheet.id)
-        const added = getModel().appendWorkbook(source, ids)
-        if (!added.length) {
-          notify('没有可追加的工作表')
-          return
-        }
-        getModel().setActiveSheet(added[0].id)
-        rendererRef?.setScroll(0, 0)
-        scheduleFormulaSync(getModel())
-        notify(`已追加 ${added.length} 个工作表`)
+        importSource(source, dialog)
         return
       }
 
-      if (!source.sheets.length) {
-        notify('没有可导入的工作表')
-        return
-      }
-      adopt(source, {
-        message: `已导入 ${dialog.title} · ${source.sheets.length} 个工作表`,
+      const session = pending.session
+      const token = ++xlsxImportToken
+      activeXlsxSession = session
+      set({
+        importDialog: null,
+        loading: '正在解析选中的工作表…',
+        loadingProgress: 0,
+        loadingCancelable: true,
       })
+
+      const report = (label: string, ratio: number) => {
+        if (token !== xlsxImportToken) return
+        set({
+          loading: formatProgress(label, ratio),
+          loadingProgress: ratio,
+          loadingCancelable: true,
+        })
+      }
+
+      void (async () => {
+        try {
+          const names = dialog.items
+            .filter((item) => selected.has(item.key))
+            .map((item) => item.name)
+          const data: ColumnarWorkbookData = await session.parse(names, (progress: XlsxImportProgress) => {
+            report(`正在解析 ${progress.sheet || dialog.title}…`, progress.ratio)
+          })
+          if (token !== xlsxImportToken) return
+
+          set({ loading: '正在重建工作簿…', loadingProgress: 0 })
+          const source = await workbookFromColumnarAsync(data, new Set(names), {
+            chunkSize: 20_000,
+            yieldToMain,
+            isCancelled: () => token !== xlsxImportToken,
+            onProgress: (ratio) => report('正在重建工作簿…', ratio),
+          })
+          if (!source || token !== xlsxImportToken) return
+
+          pendingImport = null
+          disposeXlsxSession(session)
+          importSource(source, dialog)
+        } catch (err) {
+          if (err instanceof ImportCancelledError) return
+          console.error(err)
+          if (token === xlsxImportToken) notify('xlsx 导入失败')
+        } finally {
+          if (token === xlsxImportToken) {
+            set({ loading: null, loadingProgress: null, loadingCancelable: false })
+          }
+        }
+      })()
     },
 
     closeImportDialog: () => {
+      const pending = pendingImport
       pendingImport = null
+      if (pending?.kind === 'xlsx') disposeXlsxSession(pending.session)
       set({ importDialog: null })
+    },
+
+    cancelLoading: () => {
+      xlsxImportToken += 1
+      xlsxAbort?.abort()
+      xlsxAbort = null
+      const pending = pendingImport
+      pendingImport = null
+      disposeXlsxSession(activeXlsxSession)
+      if (pending?.kind === 'xlsx') disposeXlsxSession(pending.session)
+      set({
+        loading: null,
+        loadingProgress: null,
+        loadingCancelable: false,
+        importDialog: null,
+      })
     },
 
     exportXlsxFile: () => {
       commitPending()
-      set({ loading: '正在生成 xlsx…' })
+      set({ loading: '正在生成 xlsx…', loadingProgress: null, loadingCancelable: false })
       setTimeout(async () => {
         try {
           const { exportXlsx } = await import('../io/xlsx')

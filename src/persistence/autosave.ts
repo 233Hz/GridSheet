@@ -1,5 +1,6 @@
 import { get, set, del } from 'idb-keyval'
 import { createMainThreadYielder } from '../core/schedule'
+import { perfLog, perfLogDuration, perfNow } from '../core/perfLog'
 import {
   decodeDocAsync,
   encodeWorkbookAsync,
@@ -16,11 +17,17 @@ export interface LoadedDocument {
 }
 
 export async function loadAutosaved(): Promise<LoadedDocument | null> {
+  const start = perfNow()
   try {
     const bytes = await get<Uint8Array>(KEY)
     if (!bytes) return null
     const doc = await decodeDocAsync(bytes)
-    return { workbook: workbookFromDoc(doc), activeSheetIndex: doc.activeSheetIndex ?? 0 }
+    const workbook = workbookFromDoc(doc)
+    perfLogDuration('autosave: load', start, {
+      bytes: bytes.length,
+      sheets: workbook.sheets.map((sheet) => ({ name: sheet.name, cells: sheet.cells.size })),
+    })
+    return { workbook, activeSheetIndex: doc.activeSheetIndex ?? 0 }
   } catch (err) {
     console.warn('[autosave] 读取失败，忽略本地存档', err)
     return null
@@ -108,17 +115,25 @@ export class AutoSaver {
   }
 
   private async write(): Promise<void> {
+    const start = perfNow()
+    perfLog('autosave: write start', {
+      active: this.model.sheet.name,
+      sheets: this.model.workbook.sheets.length,
+    })
     try {
       // 分块构建 JSON + 流式 gzip：批间让出主线程，避免大文档存档时卡顿
       const bytes = await encodeWorkbookAsync(this.model.workbook, this.model.activeSheetId, {
         yieldToMain: this.yieldToMain,
       })
+      const persistStart = perfNow()
       await set(KEY, bytes)
+      perfLogDuration('autosave: persisted', persistStart, { bytes: bytes.length })
       if (!this.disposed) this.onState('saved')
     } catch (err) {
       console.warn('[autosave] 保存失败', err)
       if (!this.disposed) this.onState('error')
     }
+    perfLogDuration('autosave: write done', start)
   }
 
   cancel(): void {

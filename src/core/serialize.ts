@@ -2,6 +2,7 @@ import { strToU8, strFromU8, gzipSync, gunzipSync } from 'fflate'
 import type { Cell, CellStyle, Range, SheetLink } from './types'
 import { keyCol, keyRow } from './types'
 import { Workbook, nextLinkId } from './workbook'
+import { perfLog, perfLogDuration, perfLogIfSlow, perfNow } from './perfLog'
 
 export interface SerializedSheet {
   name: string
@@ -208,10 +209,15 @@ export async function encodeWorkbookAsync(
   activeSheetId: string,
   options: EncodeWorkbookOptions = {},
 ): Promise<Uint8Array> {
+  const encodeStart = perfNow()
   if (!hasStreamCompression()) return encodeDoc(serializeWorkbook(workbook, activeSheetId))
   const chunkSize = Math.max(1000, options.chunkSize ?? 20_000)
   const yieldToMain =
     options.yieldToMain ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+  perfLog('autosave.encode: start', {
+    sheets: workbook.sheets.map((sheet) => ({ name: sheet.name, cells: sheet.cells.size })),
+    active: workbook.sheetById(activeSheetId)?.name,
+  })
 
   const compression = new CompressionStream('gzip')
   const writer = compression.writable.getWriter()
@@ -236,14 +242,22 @@ export async function encodeWorkbookAsync(
     )
     for (let s = 0; s < workbook.sheets.length; s++) {
       const sheet = workbook.sheets[s]
+      const sheetStart = perfNow()
       if (s > 0) await push(',')
       const color = sheet.color ? `,"color":${JSON.stringify(sheet.color)}` : ''
       await push(
         `{"name":${JSON.stringify(sheet.name)}${color},"freezeRows":${sheet.freezeRows},"freezeCols":${sheet.freezeCols},"cells":[`,
       )
       // 先取快照，避免序列化期间用户编辑导致同一张表前后不一致
+      const snapshotStart = perfNow()
       const entries = [...sheet.cells]
+      perfLogIfSlow('autosave.encode: snapshot', snapshotStart, 10, {
+        sheet: sheet.name,
+        cells: entries.length,
+      })
+      let maxChunkMs = 0
       for (let i = 0; i < entries.length; i += chunkSize) {
+        const chunkStart = perfNow()
         const end = Math.min(i + chunkSize, entries.length)
         const part: SerializedSheet['cells'] = []
         for (let j = i; j < end; j++) {
@@ -259,6 +273,15 @@ export async function encodeWorkbookAsync(
         // JSON.stringify(part) 形如 "[[...],[...]]"，去掉首尾方括号后拼接
         const json = JSON.stringify(part)
         await push((i > 0 ? ',' : '') + json.slice(1, -1))
+        const chunkMs = perfNow() - chunkStart
+        if (chunkMs > maxChunkMs) maxChunkMs = chunkMs
+        if (chunkMs >= 15) {
+          perfLog('autosave.encode: chunk', {
+            sheet: sheet.name,
+            cells: end - i,
+            ms: Math.round(chunkMs * 10) / 10,
+          })
+        }
         await yieldToMain()
       }
       const merges = JSON.stringify(sheet.merges.map((m) => [m.r1, m.c1, m.r2, m.c2]))
@@ -266,6 +289,11 @@ export async function encodeWorkbookAsync(
         `],"merges":${merges},"colWidths":${JSON.stringify(sheet.colAxis.overridesIn())},"rowHeights":${JSON.stringify(sheet.rowAxis.overridesIn())}}`,
       )
       await yieldToMain()
+      perfLogDuration('autosave.encode: sheet', sheetStart, {
+        sheet: sheet.name,
+        cells: entries.length,
+        maxChunkMs: Math.round(maxChunkMs * 10) / 10,
+      })
     }
     await push(`],"links":${JSON.stringify(serializeLinks(workbook))}}`)
     await writer.close()
@@ -278,5 +306,11 @@ export async function encodeWorkbookAsync(
     throw err
   }
   await pump
-  return concatBytes(output)
+  const bytes = concatBytes(output)
+  perfLogDuration('autosave.encode: done', encodeStart, {
+    bytes: bytes.length,
+    sheets: workbook.sheets.length,
+    active: workbook.sheetById(activeSheetId)?.name,
+  })
+  return bytes
 }

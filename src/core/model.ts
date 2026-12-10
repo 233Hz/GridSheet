@@ -1,6 +1,7 @@
 import { cellInput, formatNumber, parseInput } from './format'
 import { FormulaEngine } from './formula'
-import type { ComputedCell } from './formula'
+import type { ComputedCell, FormulaEngineApi } from './formula'
+import { RemoteFormulaEngine, canUseFormulaWorker } from './formulaRemote'
 import { History } from './history'
 import { Sheet } from './sheet'
 import {
@@ -16,6 +17,7 @@ import type { Cell, CellStyle, LinkSide, Pos, Range, Selection, SheetLink } from
 import { Workbook, nextLinkId } from './workbook'
 import { mergeStyle } from './style'
 import { appendSheets } from './merge'
+import { perfLog, perfLogDuration, perfLogIfSlow, perfNow } from './perfLog'
 
 export interface CellEdit {
   sheet: Sheet
@@ -29,6 +31,32 @@ export interface CellDraft {
   r: number
   c: number
   cell: Cell | null
+}
+
+/**
+ * 自动公式同步的规模上限。
+ *
+ * 超大公式表（例如 180 万格 + 1 万多条跨表/VLOOKUP 公式）即使按 6000 格分块，
+ * HyperFormula 每写入一块都可能触发全表重算，单块可达几十秒。这里先跳过自动同步，
+ * 公式单元格继续显示 xlsx 缓存值，避免切表或后台任务把页面卡死。
+ */
+const AUTO_SYNC_MAX_CELLS = 1_000_000
+const AUTO_SYNC_MAX_FORMULAS = 50_000
+
+/** 该表是否超过主线程公式同步的安全规模 */
+export function shouldDeferFormulaSync(sheet: Sheet): boolean {
+  return sheet.cells.size > AUTO_SYNC_MAX_CELLS || sheet.formulaCount > AUTO_SYNC_MAX_FORMULAS
+}
+
+function createFormulaEngine(workbook: Workbook, onResult: () => void): FormulaEngineApi {
+  if (canUseFormulaWorker() && workbook.sheets.some((sheet) => sheet.formulaCount > 0 && shouldDeferFormulaSync(sheet))) {
+    try {
+      return new RemoteFormulaEngine(workbook, onResult)
+    } catch (err) {
+      console.warn('[formula] Worker 创建失败，回退到主线程引擎', err)
+    }
+  }
+  return new FormulaEngine()
 }
 
 export interface SelectionStats {
@@ -60,7 +88,7 @@ function sameCell(a: Cell | null, b: Cell | null): boolean {
 
 export class EditorModel {
   workbook: Workbook
-  engine: FormulaEngine
+  engine: FormulaEngineApi
   history = new History()
   activeSheetId: string
   selection: Selection
@@ -73,7 +101,7 @@ export class EditorModel {
 
   constructor(workbook?: Workbook) {
     this.workbook = workbook ?? new Workbook()
-    this.engine = new FormulaEngine()
+    this.engine = createFormulaEngine(this.workbook, () => this.bump())
     for (const sheet of this.workbook.sheets) this.engine.registerSheet(sheet)
     this.activeSheetId = this.workbook.sheets[0].id
     this.selection = {
@@ -437,7 +465,7 @@ export class EditorModel {
     for (const e of edits) sheetSet.add(e.sheet)
 
     const hasFormula = edits.some((e) => e.after?.f !== undefined) || this.workbookHasFormulas()
-    if (hasFormula) {
+    if (hasFormula && !this.engine.isRemote) {
       this.ensureAllSynced()
     }
 
@@ -475,7 +503,7 @@ export class EditorModel {
     const sheetSet = new Set<Sheet>()
     for (const e of edits) sheetSet.add(e.sheet)
     const hasFormula = this.workbookHasFormulas()
-    if (hasFormula) {
+    if (hasFormula && !this.engine.isRemote) {
       this.ensureAllSynced()
     }
     for (const e of edits) {
@@ -506,12 +534,37 @@ export class EditorModel {
   }
 
   /** 把每张尚未同步的表都灌入公式引擎（跨表引用需要全量数据） */
+  /** 超过规模上限的工作表不自动进入公式引擎（显示 xlsx 缓存值） */
+  isFormulaSyncDeferred(sheet: Sheet): boolean {
+    return shouldDeferFormulaSync(sheet)
+  }
+
+  deferredFormulaSyncSheets(): Sheet[] {
+    return this.workbook.sheets.filter(
+      (sheet) => sheet.formulaCount > 0 && this.isFormulaSyncDeferred(sheet),
+    )
+  }
+
   ensureAllSynced(): void {
+    if (this.engine.isRemote) return
+    const start = perfNow()
+    const synced: string[] = []
+    const deferred: string[] = []
     for (const sheet of this.workbook.sheets) {
+      if (this.isFormulaSyncDeferred(sheet)) {
+        if (this.engine.isDirty(sheet) || !this.engine.hasSheet(sheet)) deferred.push(sheet.name)
+        continue
+      }
       if (this.engine.isDirty(sheet) || !this.engine.hasSheet(sheet)) {
+        synced.push(sheet.name)
         this.engine.syncSheet(sheet)
       }
     }
+    perfLogIfSlow('model.ensureAllSynced', start, 20, {
+      sheets: synced,
+      deferred,
+      active: this.sheet.name,
+    })
   }
 
   // ------------------------------------------------------------------ 结构操作
@@ -620,8 +673,15 @@ export class EditorModel {
   }
 
   private recalcSheet(sheet: Sheet): void {
-    if (this.workbookHasFormulas()) this.engine.syncSheet(sheet)
-    else this.engine.markDirty(sheet)
+    if (this.engine.isRemote) {
+      this.engine.syncSheet(sheet)
+      return
+    }
+    if (this.workbookHasFormulas() && !this.isFormulaSyncDeferred(sheet)) {
+      this.engine.syncSheet(sheet)
+    } else {
+      this.engine.markDirty(sheet)
+    }
   }
 
   // ------------------------------------------------------------------ 合并 / 冻结 / 尺寸
@@ -636,7 +696,7 @@ export class EditorModel {
       edits.push({ sheet, r, c, before: cloneCell(cell), after: null })
     })
     const hasFormula = this.workbookHasFormulas()
-    if (hasFormula) this.ensureAllSynced()
+    if (hasFormula && !this.engine.isRemote) this.ensureAllSynced()
     for (const e of edits) sheet.setRaw(e.r, e.c, null)
     sheet.addMerge(range)
     if (hasFormula) {
@@ -949,10 +1009,17 @@ export class EditorModel {
     const added = appendSheets(this.workbook, source, sheetIds)
     if (!added.length) return added
     for (const sheet of added) this.engine.registerSheet(sheet)
-    // 小规模公式直接算完，保持与旧行为一致；大批量交给调用方分块同步
-    const formulaCount = added.reduce((total, sheet) => total + sheet.formulaCount, 0)
-    if (formulaCount <= 5000 && added.some((sheet) => this.engine.sheetHasFormula(sheet))) {
-      for (const sheet of added) this.engine.syncSheet(sheet)
+    if (this.engine.isRemote) {
+      this.engine.syncSheet(added[0])
+    } else {
+      // 小规模公式直接算完，保持与旧行为一致；超大表跳过自动计算
+      const formulaCount = added.reduce((total, sheet) => total + sheet.formulaCount, 0)
+      if (formulaCount <= 5000 && added.some((sheet) => this.engine.sheetHasFormula(sheet))) {
+        for (const sheet of added) {
+          if (this.isFormulaSyncDeferred(sheet)) this.engine.markDirty(sheet)
+          else this.engine.syncSheet(sheet)
+        }
+      }
     }
     this.documentChanged()
     this.bump()
@@ -1109,7 +1176,7 @@ export class EditorModel {
 
   reset(workbook: Workbook, activeSheetId?: string): void {
     this.engine.destroy()
-    this.engine = new FormulaEngine()
+    this.engine = createFormulaEngine(workbook, () => this.bump())
     this.workbook = workbook
     for (const sheet of workbook.sheets) this.engine.registerSheet(sheet)
     this.activeSheetId = workbook.sheetById(activeSheetId ?? '')?.id ?? workbook.sheets[0].id
@@ -1127,7 +1194,23 @@ export class EditorModel {
 
   /** 载入后确保含公式的表完成一次计算（只同步公式表及其静态引用的表） */
   syncAllFormulas(): void {
-    const sheets = this.formulaSyncSheets()
+    if (this.engine.isRemote) {
+      this.engine.syncSheet(this.sheet)
+      return
+    }
+    const candidates = this.formulaSyncSheets()
+    if (!candidates.length) return
+    const sheets = candidates.filter((sheet) => !this.isFormulaSyncDeferred(sheet))
+    const deferred = candidates.filter((sheet) => this.isFormulaSyncDeferred(sheet))
+    if (deferred.length) {
+      perfLog('formula.syncAll: deferred', {
+        sheets: deferred.map((sheet) => ({
+          name: sheet.name,
+          cells: sheet.cells.size,
+          formulas: sheet.formulaCount,
+        })),
+      })
+    }
     if (!sheets.length) return
     for (const sheet of sheets) this.engine.syncSheet(sheet)
     this.bump()
@@ -1150,16 +1233,52 @@ export class EditorModel {
     yieldToMain: () => Promise<void> = () =>
       new Promise<void>((resolve) => setTimeout(resolve, 0)),
   ): Promise<void> {
-    const sheets = this.formulaSyncSheets()
+    if (this.engine.isRemote) {
+      this.engine.syncSheet(this.sheet)
+      return
+    }
+    const syncStart = perfNow()
+    const candidates = this.formulaSyncSheets()
+    if (!candidates.length) return
+    const sheets = candidates.filter((sheet) => !this.isFormulaSyncDeferred(sheet))
+    const deferred = candidates.filter((sheet) => this.isFormulaSyncDeferred(sheet))
+    if (deferred.length) {
+      perfLog('formula.background: deferred', {
+        sheets: deferred.map((sheet) => ({
+          name: sheet.name,
+          cells: sheet.cells.size,
+          formulas: sheet.formulaCount,
+        })),
+        active: this.sheet.name,
+      })
+    }
     if (!sheets.length) return
+    perfLog('formula.background: start', {
+      sheets: sheets.map((sheet) => ({
+        name: sheet.name,
+        cells: sheet.cells.size,
+        formulas: sheet.formulaCount,
+      })),
+      active: this.sheet.name,
+    })
     const engine = this.engine
     const seq = this.docSeq
     const cancelled = () => this.engine !== engine || this.docSeq !== seq
     for (const sheet of sheets) {
-      if (cancelled()) return
+      if (cancelled()) {
+        perfLog('formula.background: cancelled', { before: sheet.name })
+        return
+      }
+      const sheetStart = perfNow()
       const done = await engine.syncSheetChunked(sheet, { yieldToMain, isCancelled: cancelled })
+      perfLogDuration('formula.background: sheet', sheetStart, {
+        sheet: sheet.name,
+        done,
+        active: this.sheet.name,
+      })
       if (!done) return
     }
+    perfLogDuration('formula.background: done', syncStart, { active: this.sheet.name })
     this.bump()
   }
 

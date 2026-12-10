@@ -1,4 +1,5 @@
 import { clamp } from './types'
+import { perfLogIfSlow, perfNow } from './perfLog'
 
 /**
  * 一维尺寸轴：带稀疏覆盖值的行高 / 列宽管理。
@@ -142,6 +143,7 @@ export class Axis {
 
   private ensure(): void {
     if (!this.dirty) return
+    const start = perfNow()
     this.hiddenSorted = [...this.hidden].sort((a, b) => a - b)
     const keySet = new Set<number>(this.sizes.keys())
     for (const index of this.hidden) keySet.add(index)
@@ -155,6 +157,12 @@ export class Axis {
       this.deltas[i] = acc
     }
     this.dirty = false
+    perfLogIfSlow('axis.ensure', start, 5, {
+      count: this.count,
+      hidden: this.hidden.size,
+      sizes: this.sizes.size,
+      keys: this.keys.length,
+    })
   }
 
   /** 索引 i 之前（不含 i）累计的尺寸修正量 */

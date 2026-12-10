@@ -11,6 +11,7 @@ import {
 } from '../core/types'
 import type { EditorModel } from '../core/model'
 import { formatNumber } from '../core/format'
+import { perfLog, perfLogIfSlow, perfNow } from '../core/perfLog'
 import { readGridTheme } from './theme'
 import type { GridTheme } from './theme'
 
@@ -104,6 +105,7 @@ export class GridRenderer {
   /** 导航到内容范围之外时临时扩展的滚动上限（如名称框跳转、Ctrl+方向键） */
   private navScrollX = 0
   private navScrollY = 0
+  private lastDrawSheetId = ''
 
   constructor(canvas: HTMLCanvasElement, model: EditorModel) {
     this.canvas = canvas
@@ -394,12 +396,18 @@ export class GridRenderer {
   // ------------------------------------------------------------------ 滚动
 
   clampScroll(): void {
+    const start = perfNow()
     const nominalX = this.nominalMaxScrollX()
     const nominalY = this.nominalMaxScrollY()
     if (this.scrollX <= nominalX) this.navScrollX = 0
     if (this.scrollY <= nominalY) this.navScrollY = 0
     this.scrollX = clamp(this.scrollX, 0, Math.max(nominalX, this.navScrollX))
     this.scrollY = clamp(this.scrollY, 0, Math.max(nominalY, this.navScrollY))
+    perfLogIfSlow('renderer.clampScroll', start, 4, {
+      sheet: this.sheet.name,
+      maxX: Math.round(nominalX),
+      maxY: Math.round(nominalY),
+    })
   }
 
   scrollBy(dx: number, dy: number): void {
@@ -527,6 +535,10 @@ export class GridRenderer {
   draw(): void {
     const { ctx } = this
     if (!this.width || !this.height) return
+    const drawStart = perfNow()
+    const drawSheet = this.sheet
+    const sheetChanged = drawSheet.id !== this.lastDrawSheetId
+    this.lastDrawSheetId = drawSheet.id
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
     ctx.clearRect(0, 0, this.width, this.height)
     ctx.fillStyle = this.theme.background
@@ -544,6 +556,8 @@ export class GridRenderer {
 
     const cols = this.visibleCols()
     const rows = this.visibleRows()
+    const setupMs = perfNow() - drawStart
+    const contentStart = perfNow()
     const frozenCols = cols.filter((c) => c.c < sheet.freezeCols)
     const scrollCols = cols.filter((c) => c.c >= sheet.freezeCols)
     const frozenRows = rows.filter((r) => r.r < sheet.freezeRows)
@@ -560,6 +574,8 @@ export class GridRenderer {
     this.drawQuadrant(frozenRows, frozenCols, cornerClip)
 
     this.drawLinkCells()
+    const contentMs = perfNow() - contentStart
+    const overlayStart = perfNow()
 
     // 冻结分隔线
     ctx.save()
@@ -587,6 +603,27 @@ export class GridRenderer {
     this.drawScrollbars()
 
     if (this.resizeGuide) this.drawResizeGuide()
+    const overlayMs = perfNow() - overlayStart
+    const totalMs = perfNow() - drawStart
+    if (sheetChanged || totalMs >= 16 || setupMs >= 8) {
+      perfLog('renderer.draw', {
+        sheet: sheet.name,
+        sheetChanged,
+        rows: rows.length,
+        cols: cols.length,
+        cells: rows.length * cols.length,
+        freezeRows: sheet.freezeRows,
+        freezeCols: sheet.freezeCols,
+        scrollX: Math.round(this.scrollX),
+        scrollY: Math.round(this.scrollY),
+        findCells: this.findCells.length,
+        diffs: this.diffCells.length,
+        setupMs: Math.round(setupMs * 10) / 10,
+        contentMs: Math.round(contentMs * 10) / 10,
+        overlayMs: Math.round(overlayMs * 10) / 10,
+        totalMs: Math.round(totalMs * 10) / 10,
+      })
+    }
   }
 
   private drawQuadrant(rows: VisibleRow[], cols: VisibleCol[], clip: Rect): void {
@@ -882,10 +919,15 @@ export class GridRenderer {
   /** 查找匹配单元格集合，按 findCells 引用缓存，滚动重绘时不重复构建 */
   private findLookup(): Set<number> | null {
     if (this.findSetSource !== this.findCells) {
+      const start = perfNow()
       this.findSetSource = this.findCells
       this.findSet = this.findCells.length
         ? new Set(this.findCells.map((pos) => key(pos.r, pos.c)))
         : null
+      perfLogIfSlow('renderer.findLookup', start, 4, {
+        sheet: this.sheet.name,
+        cells: this.findCells.length,
+      })
     }
     return this.findSet
   }

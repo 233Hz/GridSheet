@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import {
+  Bug,
   Download,
   FilePlus2,
   FileSpreadsheet,
@@ -15,6 +16,7 @@ import {
 import { getModel, useEditorStore } from '../store/editorStore'
 import { Dropdown, MenuItem, MenuSeparator } from './ui'
 import { clearAutosaved } from '../persistence/autosave'
+import { savePerfLog } from '../core/perfLog'
 import { cellLabel } from '../core/types'
 
 export function HeaderBar() {
@@ -121,6 +123,18 @@ export function HeaderBar() {
           <span className="save-dot" />
           {stateLabel}
         </span>
+        <button
+          type="button"
+          className="ghost-btn"
+          title="导出性能日志：复现切表卡顿后点击，会下载 JSON 文件"
+          onClick={() => {
+            savePerfLog()
+            store.notify('性能日志已导出，把下载的 JSON 文件发给开发者')
+          }}
+        >
+          <Bug size={15} />
+          导出日志
+        </button>
         <button
           type="button"
           className="ghost-btn"

@@ -54,6 +54,21 @@ export function StatusBar() {
         )}
       </div>
       <div className="status-right">
+        {model.engine.isRemote ? (
+          <span
+            className="status-stat"
+            title="该工作簿公式规模较大，公式在后台 Worker 中计算；界面滚动和切换工作表不会被阻塞"
+          >
+            {model.engine.isCalculating ? '公式后台计算中…' : '公式后台计算'}
+          </span>
+        ) : model.sheet.formulaCount > 0 && model.isFormulaSyncDeferred(model.sheet) ? (
+          <span
+            className="status-stat"
+            title="该工作表公式规模过大，已暂停自动重算；公式格显示 xlsx 文件中的缓存值"
+          >
+            公式缓存模式
+          </span>
+        ) : null}
         <span className="status-stat" title="公式引擎：HyperFormula · 渲染：Canvas 2D">
           纯前端引擎
         </span>

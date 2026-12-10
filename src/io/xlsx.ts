@@ -1,11 +1,15 @@
 import { strToU8, zipSync } from 'fflate'
 import * as XLSX from 'xlsx'
 import type { EditorModel } from '../core/model'
-import { Workbook } from '../core/workbook'
 import { colLabel, MAX_COLS, MAX_ROWS, parseA1Ref } from '../core/types'
 import type { Cell, CellStyle, NumberFormatId } from '../core/types'
 import { dateToSerial, mapExcelNumberFormat } from '../core/format'
+import { StyleRegistry } from '../core/style'
 import { readXlsxExtras } from './xlsxStyles'
+import type { SheetExtras } from './xlsxStyles'
+import { buildWorkbookSubset, isZipFile, readWorkbookParts } from './xlsxZip'
+import { workbookFromColumnar } from './xlsxColumnar'
+import type { ColumnarSheetData, ColumnarWorkbookData } from './xlsxColumnar'
 
 // ---------------------------------------------------------------------------
 // 导出：自研最小 xlsx 写入器（样式完整，不依赖 SheetJS Pro）
@@ -433,164 +437,404 @@ export interface XlsxSheetInfo {
 }
 
 export interface ParsedXlsx {
-  workbook: Workbook
+  workbook: ReturnType<typeof workbookFromColumnar>
   sheets: XlsxSheetInfo[]
 }
 
-function sheetInfos(wb: XLSX.WorkBook, workbook: Workbook): XlsxSheetInfo[] {
-  return workbook.sheets.map((sheet, index) => {
-    const ws = wb.Sheets[wb.SheetNames[index]] as XLSX.WorkSheet | undefined
-    const ref = ws?.['!ref']
-    if (!ref) return { name: sheet.name, rows: 0, cols: 0 }
-    try {
-      const range = XLSX.utils.decode_range(ref)
-      return {
-        name: sheet.name,
-        rows: Math.max(0, range.e.r - range.s.r + 1),
-        cols: Math.max(0, range.e.c - range.s.c + 1),
-      }
-    } catch {
-      return { name: sheet.name, rows: 0, cols: 0 }
-    }
-  })
-}
-
-/** 解析 xlsx，返回完整工作簿与各工作表概要（导入前选择用） */
-export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
+const READ_OPTIONS: XLSX.ParsingOptions = {
+  type: 'array',
+  cellFormula: true,
+  cellDates: false,
   // 字体 / 填充 / 边框 / 数字格式全部由 readXlsxExtras 解析。
   // cellStyles 仍必须打开：SheetJS 只有在打开它时才会保留「只有公式、没有缓存值」
   // 的单元格（否则整格丢失），代价约 0.2s/60 万格。
-  const wb = XLSX.read(data, {
-    type: 'array',
-    cellFormula: true,
-    cellDates: false,
-    cellStyles: true,
-    cellText: false,
-  })
-  const worksheetExtras = readXlsxExtras(data)
-  const workbook = new Workbook(false)
-  const styleCache = new Map<string, number>()
+  cellStyles: true,
+  cellText: false,
+}
+
+interface SheetSizes {
+  colWidths: Array<[number, number]>
+  rowHeights: Array<[number, number]>
+}
+
+/**
+ * SheetJS 在 cellStyles 打开时已经解析了 `<cols>` / `<row ht hidden>`；
+ * 复用它们可以省掉一遍整表 XML 扫描。列宽换成像素的公式与旧扫描保持一致。
+ */
+function sizesFromSheet(ws: XLSX.WorkSheet): SheetSizes {
+  const colWidths: Array<[number, number]> = []
+  const rows: Array<[number, number]> = []
+  const cols = ws['!cols'] as Array<XLSX.ColInfo | undefined> | undefined
+  if (cols) {
+    for (let c = 0; c < cols.length; c++) {
+      const info = cols[c] as unknown as { width?: number; wpx?: number } | undefined
+      if (!info) continue
+      const width =
+        typeof info.width === 'number'
+          ? info.width
+          : typeof info.wpx === 'number'
+            ? (info.wpx - 5) / 7.5
+            : undefined
+      if (typeof width === 'number' && width > 0) colWidths.push([c, width * 7.5 + 5])
+    }
+  }
+  const rowInfos = ws['!rows'] as Array<XLSX.RowInfo | undefined> | undefined
+  if (rowInfos) {
+    for (let r = 0; r < rowInfos.length; r++) {
+      const info = rowInfos[r] as unknown as
+        | { hpt?: number; hpx?: number; hidden?: boolean }
+        | undefined
+      if (!info) continue
+      const hpt =
+        typeof info.hpt === 'number'
+          ? info.hpt
+          : typeof info.hpx === 'number'
+            ? (info.hpx * 72) / 96
+            : undefined
+      if (typeof hpt === 'number' && hpt > 0) rows.push([r, (hpt * 96) / 72])
+      if (info.hidden) rows.push([r, 8])
+    }
+  }
+  return { colWidths, rowHeights: rows }
+}
+
+export interface ColumnarParseProgress {
+  sheet: string
+  /** 0..1（整个工作簿，不只是当前表） */
+  ratio: number
+}
+
+/**
+ * 把 xlsx 解析成列式传输格式（Worker 内使用）。
+ * `sheetNames` 有值时只解析这些工作表：先重新打包一个最小 xlsx 再交给 SheetJS，
+ * 样式扫描也只解压选中的表。
+ */
+export function parseXlsxColumnar(
+  data: ArrayBuffer | Uint8Array,
+  sheetNames?: string[],
+  onProgress?: (progress: ColumnarParseProgress) => void,
+): ColumnarWorkbookData {
+  const raw = data instanceof Uint8Array ? data : new Uint8Array(data)
+  const names = sheetNames?.length ? new Set(sheetNames) : null
+
+  let wb: XLSX.WorkBook | null = null
+  let extras: Map<string, SheetExtras> = new Map()
+  let limited = false
+  if (names && isZipFile(raw)) {
+    const parts = readWorkbookParts(raw)
+    const selectedCount = parts
+      ? parts.sheets.reduce((count, sheet) => count + (names.has(sheet.name) ? 1 : 0), 0)
+      : 0
+    // 全部工作表都选中时无需重新打包，直接解析原文件（少一次解压 + 压缩）
+    if (parts && selectedCount > 0 && selectedCount < parts.sheets.length) {
+      const subset = buildWorkbookSubset(raw, names)
+      if (subset) {
+        try {
+          const candidate = XLSX.read(subset, READ_OPTIONS)
+          if (candidate.SheetNames.length) {
+            wb = candidate
+            extras = readXlsxExtras(raw, { names: [...names], scanSizes: false })
+            limited = true
+          }
+        } catch {
+          wb = null
+        }
+      }
+    }
+  }
+  if (!wb) {
+    wb = XLSX.read(raw, READ_OPTIONS)
+    extras = readXlsxExtras(raw, { scanSizes: false })
+  }
+
+  const registry = new StyleRegistry()
+  const styleCache = new Map<NumberFormatId, number>()
   const styleIdFor = (fmt: NumberFormatId | undefined): number | undefined => {
     if (!fmt) return undefined
     const found = styleCache.get(fmt)
     if (found !== undefined) return found
-    const id = workbook.styles.intern({ numFmt: fmt })
+    const id = registry.intern({ numFmt: fmt })
     styleCache.set(fmt, id)
     return id
   }
-  /** 调色板下标 → 工作簿样式 id（每个工作簿只 intern 一次，避免逐格拼样式字符串） */
+  /** 调色板下标 → 工作簿样式 id（每个调色板只 intern 一次） */
   let paletteIds: number[] | null = null
   const paletteIdFor = (palette: CellStyle[], index: number): number => {
-    if (!paletteIds) paletteIds = palette.map((style) => workbook.styles.intern(style))
+    if (!paletteIds) paletteIds = palette.map((style) => registry.intern(style))
     return paletteIds[index] ?? 0
   }
+  const overrideCache = new Map<string, number>()
+  const paletteIdWithFmt = (
+    extrasForSheet: SheetExtras,
+    styleIndex: number,
+    numFmt: NumberFormatId,
+  ): number => {
+    const base = extrasForSheet.palette[styleIndex]
+    if (base.numFmt) return paletteIdFor(extrasForSheet.palette, styleIndex)
+    const key = styleIndex + '|' + numFmt
+    const found = overrideCache.get(key)
+    if (found !== undefined) return found
+    const id = registry.intern({ ...base, numFmt })
+    overrideCache.set(key, id)
+    return id
+  }
+
+  const targetNames = names
+    ? wb.SheetNames.filter((name) => names.has(name))
+    : wb.SheetNames
+  const totalSheets = Math.max(1, targetNames.length)
+  const sheets: ColumnarSheetData[] = []
+  let ordinal = 0
 
   for (let sheetIndex = 0; sheetIndex < wb.SheetNames.length; sheetIndex++) {
     const name = wb.SheetNames[sheetIndex]
-    const ws = wb.Sheets[name] as XLSX.WorkSheet
-    const sheet = workbook.addSheet(name)
-    const extras = worksheetExtras.get(name) ?? worksheetExtras.get(`__index__${sheetIndex}`)
-    if (extras) {
-      sheet.freezeRows = extras.freezeRows
-      sheet.freezeCols = extras.freezeCols
+    if (names && !names.has(name)) continue
+    const ws = wb.Sheets[name] as XLSX.WorkSheet | undefined
+    const extrasForSheet =
+      extras.get(name) ?? (limited ? undefined : extras.get(`__index__${sheetIndex}`))
+    ordinal += 1
+    const baseRatio = (ordinal - 1) / totalSheets
+    const report = (ratio: number) => {
+      if (!onProgress) return
+      onProgress({
+        sheet: name,
+        ratio: Math.min(0.999, baseRatio + Math.max(0, Math.min(1, ratio)) / totalSheets),
+      })
     }
-    if (!ws) continue
+    report(0)
+    if (!ws) {
+      sheets.push(emptyColumnarSheet(name, extrasForSheet))
+      continue
+    }
+
+    const sizes = sizesFromSheet(ws)
+    const rows: number[] = []
+    const cols: number[] = []
+    const tags: number[] = []
+    const valueIds: number[] = []
+    const numbers: number[] = []
+    const strings: string[] = []
+    const stringIds = new Map<string, number>()
+    const formulas: string[] = []
+    const formulaIds: number[] = []
+    const formulaLookup = new Map<string, number>()
+    const styleIds: number[] = []
+    const seen = new Set<number>()
+    let maxRow = -1
+    let maxCol = -1
+    let parsed = 0
+
+    let refRows = 0
+    let refCols = 0
+    const ref = ws['!ref']
+    if (ref) {
+      try {
+        const range = XLSX.utils.decode_range(ref)
+        refRows = Math.max(0, range.e.r - range.s.r + 1)
+        refCols = Math.max(0, range.e.c - range.s.c + 1)
+      } catch {
+        // ignore
+      }
+    }
+    const progressRows = Math.max(1, refRows)
+
+    const internString = (value: string): number => {
+      const found = stringIds.get(value)
+      if (found !== undefined) return found
+      const id = strings.length
+      strings.push(value)
+      stringIds.set(value, id)
+      return id
+    }
+    const internFormula = (value: string): number => {
+      const found = formulaLookup.get(value)
+      if (found !== undefined) return found
+      const id = formulas.length
+      formulas.push(value)
+      formulaLookup.set(value, id)
+      return id
+    }
 
     for (const key in ws) {
-      // 跳过 !ref / !merges / !cols / !rows 等元数据
       if (key.charCodeAt(0) === 33) continue
-      const ref = parseA1Ref(key)
-      if (!ref) continue
-      const { r, c } = ref
+      const pos = parseA1Ref(key)
+      if (!pos) continue
+      const { r, c } = pos
       if (r >= MAX_ROWS || c >= MAX_COLS) continue
       const src = ws[key] as XLSX.CellObject | undefined
       if (!src || src.t === undefined) continue
 
-      const cell: Cell = {}
-      let formula: string | undefined
-      if (typeof src.f === 'string' && src.f.length) formula = src.f.replace(/^=/, '')
+      let tag = 0
+      let valueId = -1
+      let formulaId = -1
       let numFmt = mapExcelNumberFormat(src.z as string | undefined)
+      const formula = typeof src.f === 'string' && src.f.length ? src.f.replace(/^=/, '') : ''
 
       if (formula) {
-        cell.f = formula
+        formulaId = internFormula(formula)
         // 保留文件里的缓存结果：公式引擎后台同步完成前先用它显示
         const cached = src.v
-        if (typeof cached === 'number') cell.v = cached
-        else if (typeof cached === 'string' || typeof cached === 'boolean') cell.v = cached
+        if (typeof cached === 'number') {
+          tag = 1
+          valueId = numbers.length
+          numbers.push(cached)
+        } else if (typeof cached === 'boolean') {
+          tag = 3
+          valueId = cached ? 1 : 0
+        } else if (typeof cached === 'string') {
+          tag = 2
+          valueId = internString(cached)
+        }
       } else if (src.t === 'n') {
-        const v = typeof src.v === 'number' ? src.v : Number(src.v)
-        if (Number.isFinite(v)) cell.v = v
-        else cell.v = String(src.w ?? '')
+        const value = typeof src.v === 'number' ? src.v : Number(src.v)
+        if (Number.isFinite(value)) {
+          tag = 1
+          valueId = numbers.length
+          numbers.push(value)
+        } else {
+          tag = 2
+          valueId = internString(String(src.w ?? ''))
+        }
       } else if (src.t === 'b') {
-        cell.v = Boolean(src.v)
+        tag = 3
+        valueId = src.v ? 1 : 0
       } else if (src.t === 'd') {
         const date = src.v instanceof Date ? src.v : new Date(String(src.v))
         if (!Number.isNaN(date.getTime())) {
-          cell.v = dateToSerial(date)
+          tag = 1
+          valueId = numbers.length
+          numbers.push(dateToSerial(date))
           if (!numFmt) numFmt = 'date'
         }
       } else if (src.t === 'e') {
-        cell.v = String(src.w ?? src.v ?? '#ERROR!')
+        const text = String(src.w ?? src.v ?? '#ERROR!')
+        tag = 2
+        valueId = internString(text)
       } else {
-        cell.v = src.v !== undefined && src.v !== null ? String(src.v) : ''
-        if (cell.v === '') delete cell.v
+        const text = src.v !== undefined && src.v !== null ? String(src.v) : ''
+        if (text !== '') {
+          tag = 2
+          valueId = internString(text)
+        }
       }
 
-      const styleIndex = extras?.styleIds.get(key)
-      if (styleIndex !== undefined && extras) {
-        const base = extras.palette[styleIndex]
-        // 调色板里缺数字格式时用 SheetJS 的 z 兜底（少见）
-        cell.s =
-          numFmt && !base.numFmt
-            ? workbook.styles.intern({ ...base, numFmt })
-            : paletteIdFor(extras.palette, styleIndex)
+      const cellKey = r * MAX_COLS + c
+      const styleIndex = extrasForSheet?.styleIds.get(cellKey)
+      let styleId: number | undefined
+      if (styleIndex !== undefined && extrasForSheet) {
+        styleId =
+          numFmt && !extrasForSheet.palette[styleIndex]?.numFmt
+            ? paletteIdWithFmt(extrasForSheet, styleIndex, numFmt)
+            : paletteIdFor(extrasForSheet.palette, styleIndex)
       } else {
-        const sid = styleIdFor(numFmt)
-        if (sid !== undefined) cell.s = sid
+        styleId = styleIdFor(numFmt)
       }
-      if (cell.v === undefined && cell.f === undefined && cell.s === undefined) continue
-      sheet.loadCell(r, c, cell)
+      if (tag === 0 && formulaId < 0 && styleId === undefined) continue
+
+      seen.add(cellKey)
+      rows.push(r)
+      cols.push(c)
+      tags.push(tag)
+      valueIds.push(valueId)
+      formulaIds.push(formulaId)
+      styleIds.push(styleId ?? -1)
+      if (r > maxRow) maxRow = r
+      if (c > maxCol) maxCol = c
+      parsed += 1
+      if ((parsed & 4095) === 0) report(r / progressRows)
     }
 
     // 只有样式、没有值的单元格（例如整块填色）也要保留
-    if (extras) {
-      for (const [ref, styleIndex] of extras.styleIds) {
-        const pos = parseA1Ref(ref)
-        if (!pos || pos.r >= MAX_ROWS || pos.c >= MAX_COLS) continue
-        if (sheet.has(pos.r, pos.c)) continue
-        sheet.setRaw(pos.r, pos.c, { s: paletteIdFor(extras.palette, styleIndex) })
+    if (extrasForSheet && extrasForSheet.styleIds.size > seen.size) {
+      for (const [cellKey, styleIndex] of extrasForSheet.styleIds) {
+        if (seen.has(cellKey)) continue
+        const r = Math.floor(cellKey / MAX_COLS)
+        const c = cellKey % MAX_COLS
+        rows.push(r)
+        cols.push(c)
+        tags.push(0)
+        valueIds.push(-1)
+        formulaIds.push(-1)
+        styleIds.push(paletteIdFor(extrasForSheet.palette, styleIndex))
+        if (r > maxRow) maxRow = r
+        if (c > maxCol) maxCol = c
       }
     }
 
-    const merges = ws['!merges'] ?? []
-    if (merges.length) {
-      sheet.setMerges(
-        merges
-          .filter((m) => m.e.r >= m.s.r && m.e.c >= m.s.c)
-          .map((m) => ({ r1: m.s.r, c1: m.s.c, r2: m.e.r, c2: m.e.c })),
-      )
+    const merges: Array<[number, number, number, number]> = []
+    for (const merge of ws['!merges'] ?? []) {
+      if (merge.e.r >= merge.s.r && merge.e.c >= merge.s.c) {
+        merges.push([merge.s.r, merge.s.c, merge.e.r, merge.e.c])
+      }
     }
 
-    // 列宽 / 行高 / 隐藏行由 readXlsxExtras 的同一次扫描提供（SheetJS 需要在
-    // cellStyles 打开时才给 !cols / !rows，这里不再依赖它）
-    if (extras) {
-      for (const [c, px] of extras.colWidths) sheet.colAxis.setSize(c, px)
-      for (const [r, px] of extras.rowHeights) sheet.rowAxis.setSize(r, px)
-    }
+    sheets.push({
+      name,
+      freezeRows: extrasForSheet?.freezeRows ?? 0,
+      freezeCols: extrasForSheet?.freezeCols ?? 0,
+      rowCount: Math.max(refRows, maxRow + 1),
+      colCount: Math.max(refCols, maxCol + 1),
+      cellCount: rows.length,
+      rows: Int32Array.from(rows),
+      cols: Int32Array.from(cols),
+      tags: Uint8Array.from(tags),
+      valueIds: Int32Array.from(valueIds),
+      numbers: Float64Array.from(numbers),
+      strings,
+      formulaIds: Int32Array.from(formulaIds),
+      formulas,
+      styleIds: Int32Array.from(styleIds),
+      merges,
+      colWidths: sizes.colWidths.length ? sizes.colWidths : (extrasForSheet?.colWidths ?? []),
+      rowHeights: sizes.rowHeights.length ? sizes.rowHeights : (extrasForSheet?.rowHeights ?? []),
+    })
+    report(1)
   }
 
-  if (!workbook.sheets.length) workbook.addSheet()
-  return { workbook, sheets: sheetInfos(wb, workbook) }
+  onProgress?.({ sheet: '', ratio: 1 })
+  if (names && !sheets.length) throw new Error('没有可导入的工作表')
+  return { version: 1, styles: registry.toJSON(), sheets }
+}
+
+function emptyColumnarSheet(name: string, extras: SheetExtras | undefined): ColumnarSheetData {
+  return {
+    name,
+    freezeRows: extras?.freezeRows ?? 0,
+    freezeCols: extras?.freezeCols ?? 0,
+    rowCount: 0,
+    colCount: 0,
+    cellCount: 0,
+    rows: new Int32Array(0),
+    cols: new Int32Array(0),
+    tags: new Uint8Array(0),
+    valueIds: new Int32Array(0),
+    numbers: new Float64Array(0),
+    strings: [],
+    formulaIds: new Int32Array(0),
+    formulas: [],
+    styleIds: new Int32Array(0),
+    merges: [],
+    colWidths: extras?.colWidths ?? [],
+    rowHeights: extras?.rowHeights ?? [],
+  }
+}
+
+/** 解析 xlsx，返回完整工作簿与各工作表概要（导入前选择用） */
+export function parseXlsx(data: ArrayBuffer | Uint8Array): ParsedXlsx {
+  const parsed = parseXlsxColumnar(data)
+  return {
+    workbook: workbookFromColumnar(parsed),
+    sheets: parsed.sheets.map(({ name, rowCount, colCount }) => ({ name, rows: rowCount, cols: colCount })),
+  }
 }
 
 /**
  * 导入 xlsx。`sheetNames` 为空 / 省略时导入全部工作表；
- * 传入名称列表时只保留选中的工作表。
+ * 传入名称列表时只解析并保留选中的工作表。
  */
-export function importXlsx(data: ArrayBuffer | Uint8Array, sheetNames?: string[]): Workbook {
-  const { workbook } = parseXlsx(data)
-  if (sheetNames?.length) workbook.retainSheets(sheetNames)
-  return workbook
+export function importXlsx(data: ArrayBuffer | Uint8Array, sheetNames?: string[]): ReturnType<typeof workbookFromColumnar> {
+  const parsed = parseXlsxColumnar(data, sheetNames)
+  return workbookFromColumnar(parsed)
 }
 
 export { textToNumberFormat }

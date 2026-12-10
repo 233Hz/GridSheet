@@ -14,6 +14,7 @@ import {
 } from './types'
 import type { Cell, Range, UsedBounds } from './types'
 import { cellInput } from './format'
+import { perfLogIfSlow, perfNow } from './perfLog'
 
 /** 一个工作表：稀疏单元格 + 合并区 + 行高列宽 + 冻结 */
 export class Sheet {
@@ -112,6 +113,7 @@ export class Sheet {
   }
 
   recomputeBounds(): void {
+    const start = perfNow()
     let maxRow = -1
     let maxCol = -1
     let formulas = 0
@@ -126,6 +128,11 @@ export class Sheet {
     this.maxCol = maxCol
     this.formulaTotal = formulas
     this.boundsDirty = false
+    perfLogIfSlow('sheet.recomputeBounds', start, 5, {
+      sheet: this.name,
+      cells: this.cells.size,
+      formulas,
+    })
   }
 
   // ---------------------------------------------------------------- 合并区
