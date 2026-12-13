@@ -12,3 +12,6 @@ tmp
 *.log
 rust-client/target
 rust-client/tmp-*
+# 本地 IDE / 助手状态，不随仓库分发
+.openidea/
+.workbuddy/
