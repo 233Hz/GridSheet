@@ -88,6 +88,10 @@ export class GridRenderer {
   formulaRefs: Range[] = []
   /** 查找匹配项高亮 */
   findCells: Pos[] = []
+  /** 唯一值 / 重复值校验命中的单元格 */
+  dupCells: Pos[] = []
+  /** 校验模式为「唯一值」时用虚线框标注，重复值用底色标注 */
+  dupUnique = false
   /** 区域对比中不一致的单元格 */
   diffCells: Pos[] = []
   /** 当前表中已设置关联的字段列 */
@@ -102,6 +106,8 @@ export class GridRenderer {
   private wrapCache = new Map<string, string[]>()
   private findSet: Set<number> | null = null
   private findSetSource: Pos[] | null = null
+  private dupSet: Set<number> | null = null
+  private dupSetSource: Pos[] | null = null
   /** 导航到内容范围之外时临时扩展的滚动上限（如名称框跳转、Ctrl+方向键） */
   private navScrollX = 0
   private navScrollY = 0
@@ -625,6 +631,7 @@ export class GridRenderer {
         scrollX: Math.round(this.scrollX),
         scrollY: Math.round(this.scrollY),
         findCells: this.findCells.length,
+        dupCells: this.dupCells.length,
         diffs: this.diffCells.length,
         setupMs: Math.round(setupMs * 10) / 10,
         contentMs: Math.round(contentMs * 10) / 10,
@@ -645,8 +652,9 @@ export class GridRenderer {
     ctx.rect(clip.x, clip.y, clip.w, clip.h)
     ctx.clip()
 
-    // 1. 背景（用户填充色 + 查找高亮都画在文字下方，避免遮住内容）
+    // 1. 背景（用户填充色 + 查找 / 校验高亮都画在文字下方，避免遮住内容）
     const find = this.findLookup()
+    const dup = this.dupUnique ? null : this.dupLookup()
     for (const row of rows) {
       for (const col of cols) {
         const merge = sheet.getMergeAt(row.r, col.c)
@@ -655,7 +663,8 @@ export class GridRenderer {
         const cell = sheet.get(rr, cc)
         const style = styles.get(cell?.s)
         const matched = find !== null && find.has(key(rr, cc))
-        if (!style?.bg && !matched) continue
+        const dupHit = dup !== null && dup.has(key(rr, cc))
+        if (!style?.bg && !matched && !dupHit) continue
         const rect = merge
           ? this.mergeRect(merge)
           : { x: col.x, y: row.y, w: col.w, h: row.h }
@@ -665,6 +674,10 @@ export class GridRenderer {
         }
         if (matched) {
           ctx.fillStyle = this.theme.findCellBg
+          ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+        }
+        if (dupHit) {
+          ctx.fillStyle = this.theme.dupCellBg
           ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
         }
       }
@@ -940,10 +953,24 @@ export class GridRenderer {
     return this.findSet
   }
 
-  /** 查找匹配 / 公式引用高亮 */
+  /** 校验标记单元格集合，同样按引用缓存，滚动重绘时不重复构建 */
+  private dupLookup(): Set<number> | null {
+    if (this.dupSetSource !== this.dupCells) {
+      this.dupSetSource = this.dupCells
+      this.dupSet = this.dupCells.length
+        ? new Set(this.dupCells.map((pos) => key(pos.r, pos.c)))
+        : null
+    }
+    return this.dupSet
+  }
+
+  /** 查找匹配 / 校验标记 / 公式引用高亮 */
   private drawOverlays(): void {
     if (
-      (!this.formulaRefs.length && !this.diffCells.length && !this.pointRange) ||
+      (!this.formulaRefs.length &&
+        !this.diffCells.length &&
+        !(this.dupUnique && this.dupCells.length) &&
+        !this.pointRange) ||
       !this.width
     ) {
       return
@@ -967,6 +994,21 @@ export class GridRenderer {
         if (rect.x + rect.w < left || rect.y + rect.h < top) continue
         ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
       }
+    }
+
+    if (this.dupUnique && this.dupCells.length) {
+      ctx.strokeStyle = this.theme.dupBorder
+      ctx.lineWidth = 1.5
+      ctx.setLineDash([3, 2])
+      let drawn = 0
+      for (const pos of this.dupCells) {
+        const rect = this.cellRect(pos.r, pos.c)
+        if (rect.x > this.width || rect.y > this.height) continue
+        if (rect.x + rect.w < left || rect.y + rect.h < top) continue
+        if (drawn++ >= 4000) break
+        ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
+      }
+      ctx.setLineDash([])
     }
 
     if (this.formulaRefs.length) {

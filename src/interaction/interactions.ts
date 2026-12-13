@@ -677,6 +677,7 @@ export class EditorInteractions {
       if (store.contextMenu) store.closeContextMenu()
       else if (store.filterMenu) store.closeFilterMenu()
       else if (store.compare) store.closeCompare()
+      else if (store.dup) store.closeDupCheck()
       else if (store.importDialog) store.closeImportDialog()
       else if (store.find.open) store.closeFind()
       else if (store.formatPainter) store.toggleFormatPainter()
@@ -844,7 +845,8 @@ export class EditorInteractions {
           e.preventDefault()
           return
         case 'd':
-          store.fillDown()
+          if (e.shiftKey) store.openDupCheck('duplicate')
+          else store.fillDown()
           e.preventDefault()
           return
         case 'r':

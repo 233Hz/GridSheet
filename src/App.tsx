@@ -9,6 +9,7 @@ import { FindDialog } from './components/FindDialog'
 import { ContextMenu } from './components/ContextMenu'
 import { FilterMenu } from './components/FilterMenu'
 import { CompareDialog } from './components/CompareDialog'
+import { DupDialog } from './components/DupDialog'
 import { ImportDialog } from './components/ImportDialog'
 import { RelationBar } from './components/RelationBar'
 import { CompareBar } from './components/CompareBar'
@@ -65,6 +66,7 @@ export default function App() {
       <FindDialog />
       <FilterMenu />
       <CompareDialog />
+      <DupDialog />
       <ImportDialog />
       <RelationBar />
       <CompareBar />

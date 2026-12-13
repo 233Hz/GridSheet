@@ -4,6 +4,7 @@ import { EditorInteractions } from '../interaction/interactions'
 import { getModel, setRenderer, useEditorStore } from '../store/editorStore'
 import { readGridTheme } from '../render/theme'
 import { parseFormulaRefs } from '../core/references'
+import type { DupAnalysis } from '../core/duplicates'
 import { perfLog, perfNow } from '../core/perfLog'
 import { CellEditor } from './CellEditor'
 
@@ -34,6 +35,7 @@ export function GridSurface() {
     let theme = useEditorStore.getState().theme
     let findSource: Array<{ sheetId: string; r: number; c: number }> | null = null
     let findSheetId = ''
+    let dupSource: DupAnalysis | null = null
     let lastActiveSheetId = model.activeSheetId
     const unsubscribe = useEditorStore.subscribe((state) => {
       const subStart = perfNow()
@@ -65,6 +67,18 @@ export function GridSurface() {
             : []
       }
       const findMs = perfNow() - findStart
+      const dupStart = perfNow()
+      const dupAnalysis =
+        state.dup && state.dup.open && state.dup.sheetId === model.activeSheetId
+          ? state.dup.analysis
+          : null
+      // 分析对象不变时（例如只切换选项还没出结果）不重复复制标记数组
+      if (dupAnalysis !== dupSource) {
+        dupSource = dupAnalysis
+        renderer.dupCells = dupAnalysis ? dupAnalysis.marked : []
+      }
+      renderer.dupUnique = state.dup?.mode === 'unique'
+      const dupMs = perfNow() - dupStart
       const diffStart = perfNow()
       renderer.diffCells =
         state.compare && state.compare.open
@@ -92,15 +106,17 @@ export function GridSurface() {
       const clampMs = perfNow() - clampStart
       renderer.requestDraw()
       const totalMs = perfNow() - subStart
-      if (activeChanged || totalMs >= 8 || findMs >= 4 || clampMs >= 4) {
+      if (activeChanged || totalMs >= 8 || findMs >= 4 || dupMs >= 4 || clampMs >= 4) {
         perfLog('grid subscription', {
           sheet: model.sheet.name,
           activeChanged,
           findMatches: findMatches?.length ?? 0,
           findCells: renderer.findCells.length,
+          dupCells: renderer.dupCells.length,
           diffs: renderer.diffCells.length,
           links: renderer.linkRanges.length,
           findMs: Math.round(findMs * 10) / 10,
+          dupMs: Math.round(dupMs * 10) / 10,
           diffMs: Math.round(diffMs * 10) / 10,
           linkMs: Math.round(linkMs * 10) / 10,
           clampMs: Math.round(clampMs * 10) / 10,

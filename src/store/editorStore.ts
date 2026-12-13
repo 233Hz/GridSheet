@@ -24,6 +24,8 @@ import {
   rangeToTSV,
 } from '../core/clipboard'
 import { mergeStyle } from '../core/style'
+import { analyzeDuplicates } from '../core/duplicates'
+import type { DupAnalysis, DupInputCell, DupMode, DupScope } from '../core/duplicates'
 import { createMainThreadYielder } from '../core/schedule'
 import { perfLog, perfLogDuration, perfLogIfSlow, perfNow } from '../core/perfLog'
 import { parseInput } from '../core/format'
@@ -102,6 +104,23 @@ export interface CompareDraft {
   range: Range
 }
 
+/** 唯一值 / 重复值校验的会话状态 */
+export interface DupCheckState {
+  open: boolean
+  sheetId: string
+  range: Range
+  mode: DupMode
+  scope: DupScope
+  caseSensitive: boolean
+  trim: boolean
+  /** 首行为标题时不参与校验 */
+  skipFirstRow: boolean
+  checking: boolean
+  analysis: DupAnalysis | null
+  /** 完成校验时的文档版本，用于提示结果已过期 */
+  docVersion: number
+}
+
 export interface ImportItem {
   key: string
   name: string
@@ -148,6 +167,7 @@ export interface EditorState {
   filterMenu: FilterMenuState | null
   compare: CompareState | null
   compareDraft: CompareDraft | null
+  dup: DupCheckState | null
   importDialog: ImportDialogState | null
   linkDraft: LinkSide | null
   linkHistory: Array<{ sheetId: string; selection: Selection }>
@@ -230,6 +250,16 @@ export interface EditorState {
   confirmCompare: () => void
   cancelCompare: () => void
   closeCompare: () => void
+
+  // 唯一值 / 重复值校验
+  openDupCheck: (mode?: DupMode) => void
+  closeDupCheck: () => void
+  updateDupOptions: (
+    patch: Partial<Pick<DupCheckState, 'mode' | 'scope' | 'caseSensitive' | 'trim' | 'skipFirstRow'>>,
+  ) => void
+  rescanDup: () => void
+  gotoDupCell: (r: number, c: number) => void
+  selectDupCells: () => void
 
   // 关联字段
   beginLink: () => void
@@ -642,6 +672,144 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     })
   }
 
+  // ------------------------------------------------------------------ 唯一值 / 重复值校验
+
+  let dupScanToken = 0
+  let dupScanTimer: ReturnType<typeof setTimeout> | null = null
+
+  const cancelDupScan = () => {
+    dupScanToken += 1
+    if (dupScanTimer) {
+      clearTimeout(dupScanTimer)
+      dupScanTimer = null
+    }
+  }
+
+  /**
+   * 从单元格向四周扩展，尽量框住所在的连续数据块。
+   * 带预算上限，避免在 20 万行大表上做无限制探测。
+   */
+  const detectDataRegion = (r: number, c: number): Range | null => {
+    const sheet = getModel().sheet
+    if (!sheet.get(r, c)) return null
+    const bounds = sheet.usedBounds()
+    const maxRow = Math.min(bounds.maxRow, r + 200_000)
+    const maxCol = Math.min(bounds.maxCol, c + 512)
+    let r1 = r
+    let r2 = r
+    let c1 = c
+    let c2 = c
+    let budget = 3_000_000
+    const rowHasData = (row: number) => {
+      for (let cc = c1; cc <= c2 && budget > 0; cc++) {
+        budget--
+        if (sheet.get(row, cc)) return true
+      }
+      return false
+    }
+    const colHasData = (col: number) => {
+      // 只探测数据块的头部若干行，够了就能判断这一列是否属于同一块
+      const probeEnd = Math.min(r2, r1 + 400)
+      for (let rr = r1; rr <= probeEnd && budget > 0; rr++) {
+        budget--
+        if (sheet.get(rr, col)) return true
+      }
+      return false
+    }
+    for (let guard = 0; guard < 128 && budget > 0; guard++) {
+      let grew = false
+      while (r1 > 0 && budget > 0 && rowHasData(r1 - 1)) {
+        r1--
+        grew = true
+      }
+      while (r2 < maxRow && budget > 0 && rowHasData(r2 + 1)) {
+        r2++
+        grew = true
+      }
+      while (c1 > 0 && budget > 0 && colHasData(c1 - 1)) {
+        c1--
+        grew = true
+      }
+      while (c2 < maxCol && budget > 0 && colHasData(c2 + 1)) {
+        c2++
+        grew = true
+      }
+      if (!grew) break
+    }
+    return { r1, c1, r2, c2 }
+  }
+
+  /** 分片读取区域内的显示文本，大表校验期间让出主线程 */
+  const startDupScan = (state: DupCheckState, delay = 160) => {
+    cancelDupScan()
+    const token = dupScanToken
+    const model = getModel()
+    const sheet = model.getSheet(state.sheetId)
+    if (!sheet) {
+      set({ dup: null })
+      return
+    }
+    set({ dup: { ...state, checking: true } })
+
+    const r1 = state.skipFirstRow ? state.range.r1 + 1 : state.range.r1
+    const { c1, r2, c2 } = state.range
+    const entries: DupInputCell[] = []
+    const iterator = sheet.cells.entries()
+    const CHUNK = 12_000
+
+    const finish = () => {
+      if (token !== dupScanToken) return
+      const current = get().dup
+      if (!current || !current.open || current.sheetId !== state.sheetId) return
+      // 用最新的选项分组：选项变更会重新发起扫描，这里只是保证读到的是当前值
+      const analysis = analyzeDuplicates(entries, {
+        mode: current.mode,
+        scope: current.scope,
+        caseSensitive: current.caseSensitive,
+        trim: current.trim,
+      })
+      set({ dup: { ...current, checking: false, analysis, docVersion: model.docVersion } })
+      rendererRef?.requestDraw()
+      perfLog('dup: done', {
+        sheet: sheet.name,
+        range: state.range,
+        mode: current.mode,
+        compared: analysis.compared,
+        groups: analysis.groupCount,
+        marked: analysis.markedCount,
+      })
+    }
+
+    const step = () => {
+      if (token !== dupScanToken) return
+      for (let i = 0; i < CHUNK; i++) {
+        const next = iterator.next()
+        if (next.done) {
+          finish()
+          return
+        }
+        const [k, cell] = next.value
+        const r = Math.floor(k / MAX_COLS)
+        if (r < r1 || r > r2) continue
+        const c = k % MAX_COLS
+        if (c < c1 || c > c2) continue
+        const text = model.displayTextOf(sheet, r, c, cell)
+        if (!text) continue
+        entries.push({ r, c, text })
+      }
+      void yieldToMain().then(step)
+    }
+
+    if (delay > 0) {
+      dupScanTimer = setTimeout(() => {
+        dupScanTimer = null
+        void yieldToMain().then(step)
+      }, delay)
+    } else {
+      void yieldToMain().then(step)
+    }
+  }
+
   /**
    * 公式同步策略：小工作簿直接算完（感知不到）；大工作簿等首帧之后分块同步，
    * 计算期间公式格显示 xlsx 里的缓存结果，避免导入瞬间长时间冻结。
@@ -671,6 +839,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     const model = getModel()
     pendingImport = null
     cancelFindScan()
+    cancelDupScan()
     autosaveSuspended = options.persist === false
     if (autosaveSuspended) autosaver?.cancel()
     model.reset(workbook)
@@ -686,6 +855,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       filterMenu: null,
       compare: null,
       compareDraft: null,
+      dup: null,
       importDialog: null,
       linkDraft: null,
       linkHistory: [],
@@ -752,6 +922,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     filterMenu: null,
     compare: null,
     compareDraft: null,
+    dup: null,
     importDialog: null,
     linkDraft: null,
     linkHistory: [],
@@ -1515,6 +1686,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
     compareSelections: () => {
       const model = getModel()
+      if (get().dup) get().closeDupCheck()
       const ranges = model.selection.ranges
       if (ranges.length >= 2) {
         runCompare(model.activeSheetId, ranges[0], model.activeSheetId, ranges[1])
@@ -1563,6 +1735,113 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       if (get().compare) set({ compare: null })
     },
 
+    // ------------------------------------------------------------------ 唯一值 / 重复值校验
+
+    openDupCheck: (mode = 'duplicate') => {
+      commitPending()
+      const model = getModel()
+      const sheet = model.sheet
+      const bounds = sheet.usedBounds()
+      if (!bounds.rows) {
+        notify('当前工作表没有可校验的数据')
+        return
+      }
+      const sel = model.primaryRange
+      let range: Range
+      if (sel.r1 === sel.r2 && sel.c1 === sel.c2) {
+        // 只选中一个单元格时自动扩展到所在数据块，省掉手动框选
+        range = detectDataRegion(sel.r1, sel.c1) ?? {
+          r1: sel.r1,
+          c1: sel.c1,
+          r2: Math.max(sel.r1, bounds.maxRow),
+          c2: Math.max(sel.c1, bounds.maxCol),
+        }
+      } else {
+        // 整列 / 整行选择会带上巨大的空白范围，按内容边界裁剪
+        range = {
+          r1: sel.r1,
+          c1: sel.c1,
+          r2: Math.max(sel.r1, Math.min(sel.r2, bounds.maxRow)),
+          c2: Math.max(sel.c1, Math.min(sel.c2, bounds.maxCol)),
+        }
+      }
+      const state: DupCheckState = {
+        open: true,
+        sheetId: sheet.id,
+        range,
+        mode,
+        scope: 'column',
+        caseSensitive: false,
+        trim: true,
+        skipFirstRow: false,
+        checking: true,
+        analysis: null,
+        docVersion: model.docVersion,
+      }
+      set({
+        dup: state,
+        contextMenu: null,
+        filterMenu: null,
+        compare: null,
+        compareDraft: null,
+        formatPainter: null,
+        linkDraft: null,
+        find: { ...get().find, open: false },
+      })
+      startDupScan(state, 0)
+    },
+
+    closeDupCheck: () => {
+      cancelDupScan()
+      if (get().dup) set({ dup: null })
+      rendererRef?.requestDraw()
+    },
+
+    updateDupOptions: (patch) => {
+      const current = get().dup
+      if (!current) return
+      startDupScan({ ...current, ...patch })
+    },
+
+    rescanDup: () => {
+      const current = get().dup
+      if (!current) return
+      startDupScan({ ...current }, 0)
+    },
+
+    gotoDupCell: (r, c) => {
+      const dup = get().dup
+      if (!dup) return
+      const model = getModel()
+      if (model.activeSheetId !== dup.sheetId) model.setActiveSheet(dup.sheetId)
+      model.selectRange(singleCellRange(r, c))
+      rendererRef?.ensureVisible(r, c)
+    },
+
+    selectDupCells: () => {
+      const dup = get().dup
+      const marked = dup?.analysis?.marked ?? []
+      if (!dup || !marked.length) {
+        notify('没有可选择的标记单元格')
+        return
+      }
+      const model = getModel()
+      if (model.activeSheetId !== dup.sheetId) model.setActiveSheet(dup.sheetId)
+      // 多选区数量有限，避免一次设置上千个区间拖慢渲染
+      const limit = Math.min(marked.length, 200)
+      model.selectRange(singleCellRange(marked[0].r, marked[0].c))
+      for (let i = 1; i < limit; i++) {
+        model.selectRange(singleCellRange(marked[i].r, marked[i].c), { add: true })
+      }
+      rendererRef?.ensureVisible(marked[0].r, marked[0].c)
+      const total = dup.analysis?.markedCount ?? limit
+      notify(
+        total > limit
+          ? `已选中前 ${limit} 个标记单元格（共 ${total} 个）`
+          : `已选中 ${limit} 个标记单元格`,
+      )
+    },
+
     // ------------------------------------------------------------------ 关联字段
 
     beginLink: () => {
@@ -1590,6 +1869,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         r1: range.r1,
         r2: Math.min(range.r2, bounds.maxRow),
       }
+      if (get().dup) get().closeDupCheck()
       set({
         linkDraft: source,
         contextMenu: null,
@@ -1699,6 +1979,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const draft = get().linkDraft
       const compare = get().compare
       const compareDraft = get().compareDraft
+      if (get().dup?.sheetId === id) get().closeDupCheck()
       set({
         linkDraft: draft?.sheetId === id ? null : draft,
         linkHistory: get().linkHistory.filter((jump) => jump.sheetId !== id),
@@ -1749,6 +2030,8 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         perfLogIfSlow('switch: commitEdit', commitStart, 2)
       }
       if (get().formatPainter) set({ formatPainter: null })
+      // 校验结果只针对某一张工作表，切换工作表时关闭
+      if (get().dup) get().closeDupCheck()
       // 跨表对比保留：切到对比涉及的另一张表时继续显示差异
       const compare = get().compare
       const keepCompare =
@@ -2108,6 +2391,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
     openFind: () => {
       commitPending()
+      if (get().dup) get().closeDupCheck()
       const find = get().find
       set({
         find: { ...find, open: true },

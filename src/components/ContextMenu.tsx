@@ -9,12 +9,14 @@ import {
   EyeOff,
   Filter,
   GitCompare,
+  ListChecks,
   Merge,
   Rows3,
   Scissors,
   Trash2,
 } from 'lucide-react'
 import type { ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { getModel, useEditorStore } from '../store/editorStore'
 
 interface ItemProps {
@@ -38,13 +40,25 @@ function Item({ icon, label, shortcut, onClick }: ItemProps) {
 export function ContextMenu() {
   const menu = useEditorStore((state) => state.contextMenu)
   const store = useEditorStore.getState()
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
+
+  // 按实际渲染尺寸夹取位置，避免菜单过长时底部条目落到视口外
+  useLayoutEffect(() => {
+    if (!menu) {
+      setPosition(null)
+      return
+    }
+    const el = menuRef.current
+    const width = el?.offsetWidth ?? 236
+    const height = el?.offsetHeight ?? 0
+    setPosition({
+      left: Math.max(8, Math.min(menu.x, window.innerWidth - width - 8)),
+      top: Math.max(8, Math.min(menu.y, window.innerHeight - height - 8)),
+    })
+  }, [menu])
 
   if (!menu) return null
-
-  const width = 236
-  const height = 650
-  const left = Math.max(8, Math.min(menu.x, window.innerWidth - width - 8))
-  const top = Math.max(8, Math.min(menu.y, window.innerHeight - height - 8))
 
   const run = (action: () => void) => () => {
     store.closeContextMenu()
@@ -63,8 +77,9 @@ export function ContextMenu() {
 
   return (
     <div
+      ref={menuRef}
       className="context-menu"
-      style={{ left, top }}
+      style={position ?? { left: 8, top: 8, visibility: 'hidden' }}
       role="menu"
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -104,6 +119,11 @@ export function ContextMenu() {
         icon={<GitCompare size={14} />}
         label="区域对比（两块区域或跨表对比）"
         onClick={run(() => store.compareSelections())}
+      />
+      <Item
+        icon={<ListChecks size={14} />}
+        label="校验重复值 / 唯一值"
+        onClick={run(() => store.openDupCheck())}
       />
     </div>
   )

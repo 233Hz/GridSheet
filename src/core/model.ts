@@ -120,6 +120,11 @@ export class EditorModel {
     return this.workbook.sheetById(id)
   }
 
+  /** 文档版本号：每次内容变更 +1，可用于判断异步结果是否已经过期 */
+  get docVersion(): number {
+    return this.docSeq
+  }
+
   bump(): void {
     this.onChange?.()
   }

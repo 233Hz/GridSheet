@@ -10,6 +10,7 @@ import {
   Filter,
   GitCompare,
   Italic,
+  ListChecks,
   Merge,
   MoveVertical,
   Paintbrush,
@@ -215,6 +216,10 @@ export function Toolbar() {
         >
           <Filter size={15} />
         </ToolButton>
+        <Dropdown label="校验" icon={<ListChecks size={14} />} width={210} title="校验唯一值 / 重复值 (Ctrl+Shift+D)">
+          <MenuItem label="校验重复值（出现 ≥ 2 次）" onClick={() => store.openDupCheck('duplicate')} />
+          <MenuItem label="校验唯一值（只出现 1 次）" onClick={() => store.openDupCheck('unique')} />
+        </Dropdown>
         <ToolButton
           title="区域数据对比（Ctrl 拖选两块区域，或先选区域 A 再切表选区域 B）"
           onClick={() => store.compareSelections()}

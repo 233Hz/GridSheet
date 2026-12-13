@@ -6,7 +6,7 @@ Pure front-end Excel-like spreadsheet editor (Canvas-rendered grid, HyperFormula
 
 ```bash
 pnpm dev            # Vite dev server on :5173 (host exposed); ignores shots/, tmp/, scripts/
-pnpm test           # vitest run, node env, src/**/*.test.ts only (11 files / 67 tests)
+pnpm test           # vitest run, node env, src/**/*.test.ts only (12 files / 94 tests)
 pnpm typecheck      # tsc --noEmit
 pnpm build          # typecheck + production build
 pnpm build:pages    # typecheck + build with base=/GridSheet/ (GitHub Pages)
@@ -28,6 +28,7 @@ pnpm build:pages    # typecheck + build with base=/GridSheet/ (GitHub Pages)
 - `src/io/xlsx.ts` is dynamically imported on demand (import/export only). Do not import it statically from the store or the initial bundle.
 - Appending imported sheets goes through `src/core/merge.ts` (`appendSheets`) and `EditorModel.appendWorkbook`; it copies styles, merges, sizes and rewrites sheet-name references when a name collides. Changes to import/append must keep the formula rewrite and style interning intact.
 - Cross-sheet links live in `Workbook.links` (`LinkSide`/`SheetLink` in `core/types.ts`). `EditorModel.lookupLinks()` builds a lazy per-column index cached against an internal document sequence; editing a key column must invalidate it. Relations serialize by sheet name (not runtime id) and Alt+click navigation is handled in `interaction/interactions.ts`.
+- Unique/duplicate validation: grouping is pure logic in `src/core/duplicates.ts` (unit-tested, no DOM). The store's `startDupScan` reads display text from the sparse map in chunks and stores `dup.analysis`; `EditorModel.docVersion` (public getter over `docSeq`) detects stale results. Canvas marking uses `renderer.dupCells` + `dupUnique` (fill for duplicates, dashed outline for unique values); the dialog is `components/DupDialog.tsx`. Validation never writes cells or styles.
 - Formula autocomplete is pure parsing in `src/core/formulaSuggest.ts` (unit-tested), with UI state in `components/FormulaSuggest.tsx`. It is shared by both `CellEditor` and `FormulaBar`; function metadata comes from `FormulaEngine.functions()`. Formula point-mode (click/drag a cell while editing a `=` formula) lives in `interaction/interactions.ts` and inserts references via the store's `insertReference`/`editPointing` state.
 - `window.__gridsheet = { model, store, getRenderer }` is intentionally exposed for console debugging and `scripts/smoke.mjs`; keep it working.
 - Zustand store (`src/store/editorStore.ts`) bumps `rev` on model changes; components subscribe to slices. Cross-cutting UI flows (find/filter/compare/edit session/format painter) are store state, not React context.
