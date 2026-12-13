@@ -199,12 +199,16 @@ enum Drag {
     },
     ColResize {
         col: u32,
+        /// 框选多列时一起调整的列（包含 col）；只选中一列时就是 [col]。
+        cols: Vec<u32>,
         start_x: f32,
         initial: f32,
         size: f32,
     },
     RowResize {
         row: u32,
+        /// 框选多行时一起调整的行（包含 row）；只选中一行时就是 [row]。
+        rows: Vec<u32>,
         start_y: f32,
         initial: f32,
         size: f32,
@@ -512,6 +516,7 @@ impl GridState {
                 }
                 Some(Drag::ColResize {
                     col,
+                    cols,
                     start_x,
                     initial,
                     ..
@@ -524,6 +529,7 @@ impl GridState {
                     );
                     self.drag = Some(Drag::ColResize {
                         col,
+                        cols: cols.clone(),
                         start_x,
                         initial,
                         size,
@@ -532,11 +538,16 @@ impl GridState {
                         .col_pos(col)
                         .map(|(x, _)| x + size * self.zoom)
                         .unwrap_or(pointer.x);
-                    self.resize_preview =
-                        Some((AxisKind::Col, col, x, format!("{} px", size as i32)));
+                    let label = if cols.len() > 1 {
+                        format!("{} px · {} 列", size as i32, cols.len())
+                    } else {
+                        format!("{} px", size as i32)
+                    };
+                    self.resize_preview = Some((AxisKind::Col, col, x, label));
                 }
                 Some(Drag::RowResize {
                     row,
+                    rows,
                     start_y,
                     initial,
                     ..
@@ -549,6 +560,7 @@ impl GridState {
                     );
                     self.drag = Some(Drag::RowResize {
                         row,
+                        rows: rows.clone(),
                         start_y,
                         initial,
                         size,
@@ -557,8 +569,12 @@ impl GridState {
                         .row_pos(row)
                         .map(|(y, _)| y + size * self.zoom)
                         .unwrap_or(pointer.y);
-                    self.resize_preview =
-                        Some((AxisKind::Row, row, y, format!("{} px", size as i32)));
+                    let label = if rows.len() > 1 {
+                        format!("{} px · {} 行", size as i32, rows.len())
+                    } else {
+                        format!("{} px", size as i32)
+                    };
+                    self.resize_preview = Some((AxisKind::Row, row, y, label));
                 }
                 Some(Drag::HScroll) => self.scroll_from_h(layout, pointer.x),
                 Some(Drag::VScroll) => self.scroll_from_v(layout, pointer.y),
@@ -570,11 +586,11 @@ impl GridState {
         if response.drag_stopped() {
             if let Some(drag) = self.drag.take() {
                 match drag {
-                    Drag::ColResize { col, size, .. } => {
-                        model.set_col_width(col, size, false);
+                    Drag::ColResize { cols, size, .. } => {
+                        model.set_cols_width(&cols, size, false);
                     }
-                    Drag::RowResize { row, size, .. } => {
-                        model.set_row_height(row, size, false);
+                    Drag::RowResize { rows, size, .. } => {
+                        model.set_rows_height(&rows, size, false);
                     }
                     Drag::Fill {
                         source,
@@ -677,8 +693,10 @@ impl GridState {
         // 边界拖拽优先于筛选漏斗：筛选开启时列头右侧也有漏斗，否则拖边界会被误判成打开筛选。
         if let Some(col) = col_resize_at(layout, pointer) {
             let initial = model.sheet().col_axis.size(col);
+            let cols = resize_col_targets(model, col);
             self.drag = Some(Drag::ColResize {
                 col,
+                cols,
                 start_x: pointer.x,
                 initial,
                 size: initial,
@@ -687,8 +705,10 @@ impl GridState {
         }
         if let Some(row) = row_resize_at(layout, pointer) {
             let initial = model.sheet().row_axis.size(row);
+            let rows = resize_row_targets(model, row);
             self.drag = Some(Drag::RowResize {
                 row,
+                rows,
                 start_y: pointer.y,
                 initial,
                 size: initial,
@@ -1592,6 +1612,32 @@ fn row_resize_at(layout: &Layout, pos: Pos2) -> Option<u32> {
         }
     }
     None
+}
+
+/// 框选整列后拖动列宽：返回一起调整的列；否则只调整被拖的那一列。
+fn resize_col_targets(model: &EditorModel, col: u32) -> Vec<u32> {
+    let mut cols = Vec::new();
+    for range in &model.selection.ranges {
+        if range.r1 == 0 && range.r2 == MAX_ROWS - 1 {
+            cols.extend(range.c1..=range.c2);
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    if cols.contains(&col) { cols } else { vec![col] }
+}
+
+/// 框选整行后拖动行高：返回一起调整的行；否则只调整被拖的那一行。
+fn resize_row_targets(model: &EditorModel, row: u32) -> Vec<u32> {
+    let mut rows = Vec::new();
+    for range in &model.selection.ranges {
+        if range.c1 == 0 && range.c2 == MAX_COLS - 1 {
+            rows.extend(range.r1..=range.r2);
+        }
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    if rows.contains(&row) { rows } else { vec![row] }
 }
 
 fn auto_fit_col(model: &mut EditorModel, col: u32) {

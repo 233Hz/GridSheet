@@ -1000,36 +1000,54 @@ impl EditorModel {
     }
 
     pub fn set_col_width(&mut self, col: u32, width: f32, auto: bool) {
+        self.set_cols_width(&[col], width, auto);
+    }
+
+    /// 批量调整列宽（框选多列后拖动）：所有列使用同一宽度，只记一条撤销。
+    pub fn set_cols_width(&mut self, cols: &[u32], width: f32, auto: bool) {
+        if cols.is_empty() {
+            return;
+        }
         let sheet_id = self.active_sheet_id.clone();
         let Some(sheet) = self.workbook.sheet_by_id_mut(&sheet_id) else {
             return;
         };
-        let before = if sheet.col_axis.has_custom(col) {
-            Some(sheet.col_axis.size(col))
-        } else {
-            None
-        };
-        sheet.col_axis.set_size(col, width);
-        let after = sheet.col_axis.size(col);
-        if before == Some(after) {
+        let mut before = Vec::with_capacity(cols.len());
+        for &col in cols {
+            let prev = if sheet.col_axis.has_custom(col) {
+                Some(sheet.col_axis.size(col))
+            } else {
+                None
+            };
+            sheet.col_axis.set_size(col, width);
+            before.push((col, prev));
+        }
+        let after = sheet.col_axis.size(cols[0]);
+        if !before.iter().any(|(_, prev)| *prev != Some(after)) {
             return;
         }
         let undo_id = sheet_id.clone();
         let redo_id = sheet_id;
+        let undo_cols = before;
+        let redo_cols = cols.to_vec();
         self.history.push(
             if auto { "自动列宽" } else { "调整列宽" },
             Box::new(move |model| {
                 if let Some(sheet) = model.workbook.sheet_by_id_mut(&undo_id) {
-                    match before {
-                        Some(size) => sheet.col_axis.set_size(col, size),
-                        None => sheet.col_axis.reset_size(col),
+                    for &(col, prev) in &undo_cols {
+                        match prev {
+                            Some(size) => sheet.col_axis.set_size(col, size),
+                            None => sheet.col_axis.reset_size(col),
+                        }
                     }
                 }
                 model.bump();
             }),
             Box::new(move |model| {
                 if let Some(sheet) = model.workbook.sheet_by_id_mut(&redo_id) {
-                    sheet.col_axis.set_size(col, after);
+                    for &col in &redo_cols {
+                        sheet.col_axis.set_size(col, after);
+                    }
                 }
                 model.bump();
             }),
@@ -1039,36 +1057,54 @@ impl EditorModel {
     }
 
     pub fn set_row_height(&mut self, row: u32, height: f32, auto: bool) {
+        self.set_rows_height(&[row], height, auto);
+    }
+
+    /// 批量调整行高（框选多行后拖动）：所有行使用同一高度，只记一条撤销。
+    pub fn set_rows_height(&mut self, rows: &[u32], height: f32, auto: bool) {
+        if rows.is_empty() {
+            return;
+        }
         let sheet_id = self.active_sheet_id.clone();
         let Some(sheet) = self.workbook.sheet_by_id_mut(&sheet_id) else {
             return;
         };
-        let before = if sheet.row_axis.has_custom(row) {
-            Some(sheet.row_axis.size(row))
-        } else {
-            None
-        };
-        sheet.row_axis.set_size(row, height);
-        let after = sheet.row_axis.size(row);
-        if before == Some(after) {
+        let mut before = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let prev = if sheet.row_axis.has_custom(row) {
+                Some(sheet.row_axis.size(row))
+            } else {
+                None
+            };
+            sheet.row_axis.set_size(row, height);
+            before.push((row, prev));
+        }
+        let after = sheet.row_axis.size(rows[0]);
+        if !before.iter().any(|(_, prev)| *prev != Some(after)) {
             return;
         }
         let undo_id = sheet_id.clone();
         let redo_id = sheet_id;
+        let undo_rows = before;
+        let redo_rows = rows.to_vec();
         self.history.push(
             if auto { "自动行高" } else { "调整行高" },
             Box::new(move |model| {
                 if let Some(sheet) = model.workbook.sheet_by_id_mut(&undo_id) {
-                    match before {
-                        Some(size) => sheet.row_axis.set_size(row, size),
-                        None => sheet.row_axis.reset_size(row),
+                    for &(row, prev) in &undo_rows {
+                        match prev {
+                            Some(size) => sheet.row_axis.set_size(row, size),
+                            None => sheet.row_axis.reset_size(row),
+                        }
                     }
                 }
                 model.bump();
             }),
             Box::new(move |model| {
                 if let Some(sheet) = model.workbook.sheet_by_id_mut(&redo_id) {
-                    sheet.row_axis.set_size(row, after);
+                    for &row in &redo_rows {
+                        sheet.row_axis.set_size(row, after);
+                    }
                 }
                 model.bump();
             }),
@@ -1698,6 +1734,34 @@ fn _unused(_: HAlign, _: VAlign, _: NumberFormatId, _: Borders) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_resize_columns_and_rows_uses_single_undo() {
+        let mut model = EditorModel::default();
+        let default_col = model.sheet().col_axis.size(1);
+        model.set_cols_width(&[0, 2, 3], 140.0, false);
+        for c in [0, 2, 3] {
+            assert_eq!(model.sheet().col_axis.size(c), 140.0);
+        }
+        assert_eq!(model.sheet().col_axis.size(1), default_col);
+        model.undo();
+        for c in [0, 2, 3] {
+            assert_eq!(model.sheet().col_axis.size(c), default_col);
+        }
+        model.redo();
+        for c in [0, 2, 3] {
+            assert_eq!(model.sheet().col_axis.size(c), 140.0);
+        }
+
+        let default_row = model.sheet().row_axis.size(2);
+        model.set_rows_height(&[1, 5], 44.0, false);
+        assert_eq!(model.sheet().row_axis.size(1), 44.0);
+        assert_eq!(model.sheet().row_axis.size(5), 44.0);
+        assert_eq!(model.sheet().row_axis.size(2), default_row);
+        model.undo();
+        assert_eq!(model.sheet().row_axis.size(1), default_row);
+        assert_eq!(model.sheet().row_axis.size(5), default_row);
+    }
 
     #[test]
     fn edit_undo_redo() {

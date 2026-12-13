@@ -159,6 +159,11 @@ pub struct GridSheetApp {
     format_painter: Option<CellStyle>,
     edit_cursor: usize,
     pending_cursor: Option<usize>,
+    /// 上两帧内点过 fx（焦点投降在下一帧才上报 lost_focus，需要多守一帧）。
+    fx_button_guard: bool,
+    /// 上一次点选引用在编辑文本中的字符区间 (start, end) 及引用文本。
+    /// 再次点选时替换这一段，而不是把新引用追加到后面。
+    last_ref_span: Option<(usize, usize, String)>,
     functions: Vec<crate::core::formula_suggest::FormulaFunction>,
     formula_suggest: Option<crate::core::formula_suggest::FormulaSuggestionContext>,
     suggest_index: usize,
@@ -221,6 +226,8 @@ impl GridSheetApp {
             format_painter: None,
             edit_cursor: 0,
             pending_cursor: None,
+            fx_button_guard: false,
+            last_ref_span: None,
             functions: crate::core::formula_suggest::builtin_functions(),
             formula_suggest: None,
             suggest_index: 0,
@@ -245,6 +252,11 @@ impl GridSheetApp {
         };
         if app.screenshot_path.is_some() {
             app.screenshot_countdown = Some(45);
+            // 截图模式可选指定主题：GRIDSHEET_SCREENSHOT_THEME=dark
+            if std::env::var("GRIDSHEET_SCREENSHOT_THEME").ok().as_deref() == Some("dark") {
+                app.theme = GridTheme::dark();
+                configure_style(&cc.egui_ctx, &app.theme);
+            }
             // 截图模式可选打开一个弹窗，便于自查对话框样式：GRIDSHEET_SCREENSHOT_DIALOG=find
             match std::env::var("GRIDSHEET_SCREENSHOT_DIALOG").ok().as_deref() {
                 Some("find") => app.find.open = true,
@@ -257,6 +269,32 @@ impl GridSheetApp {
                         Some("=SU".to_owned()),
                         EditFocus::FormulaBar,
                     );
+                }
+                Some("import") => {
+                    let mut workbook = Workbook::new(false);
+                    for name in ["销售报表", "使用说明", "数据明细"] {
+                        workbook.add_sheet(Some(name), None);
+                    }
+                    app.open_import_dialog(workbook, "GridSheet-20261207-2111.xlsx");
+                }
+                Some("link") => {
+                    app.link_draft = Some(LinkSide {
+                        sheet_id: app.model.active_sheet_id.clone(),
+                        col: 0,
+                        r1: 0,
+                        r2: 0,
+                    });
+                }
+                Some("refdup") => {
+                    // 模拟公式点选：连续三次点同一个单元格，公式栏里不应出现 H7H7H7。
+                    app.start_edit_with_focus(
+                        Pos::new(0, 0),
+                        Some("=C3*D3".to_owned()),
+                        EditFocus::FormulaBar,
+                    );
+                    for _ in 0..3 {
+                        app.insert_reference(Range::single(6, 7));
+                    }
                 }
                 Some("filter") => {
                     let range = Range::new(0, 0, 10, 3);
@@ -288,6 +326,7 @@ impl GridSheetApp {
         self.format_painter = None;
         self.edit_cursor = 0;
         self.pending_cursor = None;
+        self.last_ref_span = None;
         self.formula_suggest = None;
         self.suggest_index = 0;
         self.suggest_dismissed = false;
@@ -518,6 +557,7 @@ impl GridSheetApp {
         // 首次聚焦后把光标放到末尾，避免 TextEdit 初始化时把光标放在 0，
         // 导致点选引用插入到已有公式内容前面。
         self.pending_cursor = Some(self.edit_cursor);
+        self.last_ref_span = None;
         self.formula_suggest = None;
         self.suggest_dismissed = false;
         self.editing = Some(EditState {
@@ -537,6 +577,7 @@ impl GridSheetApp {
         self.grid.editing_cell = None;
         self.grid.reference_ranges.clear();
         self.grid.point_range = None;
+        self.last_ref_span = None;
         let sheet_id = self.model.active_sheet_id.clone();
         self.model
             .set_cell_input(&sheet_id, edit.pos.r, edit.pos.c, &edit.text);
@@ -550,6 +591,7 @@ impl GridSheetApp {
         self.grid.editing_cell = None;
         self.grid.reference_ranges.clear();
         self.grid.point_range = None;
+        self.last_ref_span = None;
     }
 
     fn move_active(&mut self, dr: i32, dc: i32, extend: bool) {
@@ -1244,15 +1286,36 @@ impl GridSheetApp {
             return;
         };
         let reference = range.label();
-        let cursor = self.edit_cursor.min(edit.text.chars().count());
-        let byte = char_to_byte(&edit.text, cursor);
-        edit.text.insert_str(byte, &reference);
+        let length = edit.text.chars().count();
+        let mut cursor = self.edit_cursor.min(length);
+        // 连续点选时替换上一次插入的引用：反复点同一个单元格不会变成 A1A1，
+        // 换一个单元格也是修改引用而不是往后追加（与 Excel 的区域点选一致）。
+        if let Some((start, end, previous)) = self.last_ref_span.clone()
+            && end <= length
+            && cursor == end
+            && edit
+                .text
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .collect::<String>()
+                == previous
+        {
+            let start_byte = char_to_byte(&edit.text, start);
+            let end_byte = char_to_byte(&edit.text, end);
+            edit.text.replace_range(start_byte..end_byte, &reference);
+            cursor = start;
+        } else {
+            let byte = char_to_byte(&edit.text, cursor);
+            edit.text.insert_str(byte, &reference);
+        }
         let caret = cursor + reference.chars().count();
         self.edit_cursor = caret;
         self.pending_cursor = Some(caret);
         edit.request_focus = true;
         self.grid.suppress_commit = true;
         self.grid.reference_ranges = crate::core::references::parse_formula_refs(&edit.text);
+        self.last_ref_span = Some((cursor, caret, reference));
     }
 
     fn begin_link(&mut self) {
@@ -1567,9 +1630,13 @@ impl GridSheetApp {
                 && let Some(state) = egui::text_edit::TextEditState::load(ui.ctx(), id)
                 && let Some(range) = state.cursor.char_range()
             {
-                self.edit_cursor = range.primary.index.into();
+                let caret: usize = range.primary.index.into();
+                self.edit_cursor = caret;
             }
-            if let Some(caret) = self.pending_cursor.take()
+            // 只有当前正在编辑的控件才能消费待设置的光标：
+            // 公式栏与单元格编辑器共用 pending_cursor，抢走它会把光标重置到开头。
+            if focus_cell
+                && let Some(caret) = self.pending_cursor.take()
                 && let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id)
             {
                 state
@@ -1585,14 +1652,20 @@ impl GridSheetApp {
                 && response.lost_focus()
                 && self.grid.point_range.is_none()
                 && !suppress_commit
+                && !self.fx_button_guard
             {
                 commit = true;
             }
             if self.grid.point_range.is_some() {
                 // 公式点选引用时保持编辑会话，不因点击网格而提交。
-                response.request_focus();
-                edit.request_focus = false;
-                edit.focused = true;
+                // 只有编辑焦点本来就在单元格里时才抢回焦点；若在公式栏编辑，
+                // 抢焦点会让单元格编辑器用自己旧的内部光标覆盖 edit_cursor，
+                // 引用就会插到公式中间（例如 =S|UM() 变成 =SD7:D17UM()）。
+                if focus_cell {
+                    response.request_focus();
+                    edit.request_focus = false;
+                    edit.focused = true;
+                }
             }
             if plain_enter && !apply_suggestion {
                 commit = true;
@@ -2744,79 +2817,166 @@ impl GridSheetApp {
         let Some(state) = &mut self.import_dialog else {
             return;
         };
-        let mut open = true;
+        let theme = self.theme;
         let mut accept = false;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
         let sheets: Vec<(String, String)> = state
             .workbook
             .sheets
             .iter()
             .map(|sheet| (sheet.id.clone(), sheet.name.clone()))
             .collect();
-        egui::Window::new("导入工作表")
+        let total = sheets.len();
+        egui::Window::new("import-dialog")
+            .id(egui::Id::new("import-dialog"))
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
-            .default_width(360.0)
+            .frame(dialog_frame(&theme))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(&state.label)
-                        .size(11.0)
-                        .color(self.theme.header_text),
-                );
+                ui.set_width(380.0);
+                // 标题行（对齐 Web 的 .find-head）：左标题 + 右侧关闭。
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut state.append, "追加到当前工作簿");
+                    ui.label(RichText::new("导入工作表").size(13.0).color(theme.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(egui_phosphor::regular::X)
+                                        .size(12.0)
+                                        .color(theme.header_text),
+                                )
+                                .frame(false)
+                                .min_size(Vec2::splat(22.0)),
+                            )
+                            .on_hover_text("关闭 (Esc)")
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+                ui.add_space(7.0);
+                // 文件信息：名称左对齐、工作表数量右对齐。
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        RichText::new("取消勾选则替换当前工作簿")
-                            .size(10.0)
-                            .color(self.theme.header_text),
+                        RichText::new(egui_phosphor::regular::FILE_XLS)
+                            .size(14.0)
+                            .color(theme.header_text),
+                    );
+                    let meta = format!("共 {total} 张工作表");
+                    let meta_width = ui
+                        .painter()
+                        .layout_no_wrap(
+                            meta.clone(),
+                            FontId::new(10.5, FontFamily::Proportional),
+                            theme.header_text,
+                        )
+                        .size()
+                        .x;
+                    let name_width = (ui.available_width() - meta_width - 12.0).max(80.0);
+                    ui.add_sized(
+                        Vec2::new(name_width, 18.0),
+                        egui::Label::new(RichText::new(&state.label).size(11.5).color(theme.text))
+                            .truncate(),
+                    );
+                    ui.label(RichText::new(meta).size(10.5).color(theme.header_text));
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if web_button(ui, &theme, "替换当前工作簿", !state.append, false, true)
+                        .clicked()
+                    {
+                        state.append = false;
+                    }
+                    if web_button(ui, &theme, "追加工作表", state.append, false, true).clicked()
+                    {
+                        state.append = true;
+                    }
+                    ui.label(
+                        RichText::new(if state.append {
+                            "现有数据保留，重名表自动加后缀"
+                        } else {
+                            "当前工作簿将被替换"
+                        })
+                        .size(10.0)
+                        .color(theme.header_text),
                     );
                 });
+                ui.add_space(10.0);
                 ui.separator();
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let all = sheets.iter().all(|(id, _)| state.selected.contains(id));
-                    let mut checked = all;
-                    if ui.checkbox(&mut checked, "全选").changed() {
-                        if checked {
-                            state.selected = sheets.iter().map(|(id, _)| id.clone()).collect();
-                        } else {
+                    if web_button(
+                        ui,
+                        &theme,
+                        if all { "取消全选" } else { "全选" },
+                        false,
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        if all {
                             state.selected.clear();
+                        } else {
+                            state.selected = sheets.iter().map(|(id, _)| id.clone()).collect();
                         }
                     }
                     ui.label(
-                        RichText::new(format!("已选 {} / {}", state.selected.len(), sheets.len()))
-                            .size(10.0)
-                            .color(self.theme.header_text),
+                        RichText::new(format!("已选 {} / {}", state.selected.len(), total))
+                            .size(10.5)
+                            .color(theme.header_text),
                     );
                 });
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("import-sheets")
-                    .max_height(260.0)
+                    .max_height(210.0)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         for (id, name) in &sheets {
-                            let mut checked = state.selected.contains(id);
-                            if ui.checkbox(&mut checked, name).changed() {
+                            let checked = state.selected.contains(id);
+                            if checkbox_row(ui, &theme, name, checked) {
                                 if checked {
-                                    state.selected.insert(id.clone());
-                                } else {
                                     state.selected.remove(id);
+                                } else {
+                                    state.selected.insert(id.clone());
                                 }
                             }
                         }
                     });
+                ui.add_space(6.0);
                 ui.separator();
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
-                        cancel = true;
-                    }
-                    if ui.button("导入").clicked() {
-                        accept = true;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if web_button(
+                            ui,
+                            &theme,
+                            if state.append { "追加" } else { "导入" },
+                            false,
+                            true,
+                            !state.selected.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            accept = true;
+                        }
+                        if web_button(ui, &theme, "取消", false, false, true).clicked() {
+                            cancel = true;
+                        }
+                    });
                 });
             });
         if accept {
             self.apply_import();
-        } else if !open || cancel {
+        } else if cancel {
             self.import_dialog = None;
         }
     }
@@ -4007,6 +4167,8 @@ impl GridSheetApp {
     }
 
     fn formula_bar(&mut self, ui: &mut Ui) {
+        let fx_guard_prev = self.fx_button_guard;
+        self.fx_button_guard = false;
         let active = self.model.selection.active;
         let bg = if self.theme.dark {
             Color32::from_rgb(0x22, 0x22, 0x22)
@@ -4142,14 +4304,34 @@ impl GridSheetApp {
                         }
                     });
             });
-            // fx 按钮：点击插入公式（对齐 Web 的可点击 fx）
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("fx").size(13.0).color(self.theme.header_text))
-                        .frame(false)
-                        .min_size(Vec2::new(24.0, 24.0)),
-                )
+            // fx 按钮：点击插入公式（对齐 Web 的可点击 fx）；悬停时给出浅灰底反馈。
+            let fx_response = {
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(24.0, 24.0), egui::Sense::click());
+                let hovered = response.hovered();
+                if hovered {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(2), hover_bg(&self.theme));
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "fx",
+                    FontId::new(13.0, FontFamily::Proportional),
+                    if hovered {
+                        self.theme.text
+                    } else {
+                        self.theme.header_text
+                    },
+                );
+                response
+            };
+            // fx 的按下与释放帧都会让公式栏失焦：这两帧不能提交/下移当前编辑。
+            let fx_active = fx_response.clicked() || fx_response.is_pointer_button_down_on();
+            self.fx_button_guard = fx_active || fx_guard_prev;
+            if fx_response
                 .on_hover_text("插入公式")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
                 insert_formula = true;
@@ -4193,13 +4375,19 @@ impl GridSheetApp {
             {
                 {
                     let id = egui::Id::new("formula-bar-editor");
+                    // 与单元格编辑器共用 pending_cursor：只有公式栏持有焦点时才消费。
+                    let formula_focus = self
+                        .editing
+                        .as_ref()
+                        .is_some_and(|edit| edit.focus == EditFocus::FormulaBar);
                     if response.has_focus()
                         && let Some(state) = egui::text_edit::TextEditState::load(ui.ctx(), id)
                         && let Some(range) = state.cursor.char_range()
                     {
                         self.edit_cursor = range.primary.index.into();
                     }
-                    if let Some(caret) = self.pending_cursor.take()
+                    if formula_focus
+                        && let Some(caret) = self.pending_cursor.take()
                         && let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id)
                     {
                         state
@@ -4229,6 +4417,7 @@ impl GridSheetApp {
                                 .is_some_and(|pos| self.grid.last_layout.rect.contains(pos))
                     });
                     if response.lost_focus()
+                        && !self.fx_button_guard
                         && self
                             .editing
                             .as_ref()
@@ -4254,14 +4443,16 @@ impl GridSheetApp {
 
         if insert_formula {
             if let Some(edit) = &mut self.editing {
-                let cursor = self.edit_cursor.min(edit.text.chars().count());
-                let byte = char_to_byte(&edit.text, cursor);
-                edit.text.insert(byte, '=');
                 edit.focus = EditFocus::FormulaBar;
                 edit.request_focus = true;
-                text = edit.text.clone();
-                self.edit_cursor = cursor + 1;
-                self.pending_cursor = Some(self.edit_cursor);
+                // 已经在编辑公式时，fx 只把焦点移回公式栏，不再重复插入等号；
+                // 否则连续点击 fx 会把「=」反复写进当前单元格并下移（对齐 Web 的 fx 行为）。
+                if !edit.text.trim_start().starts_with('=') {
+                    edit.text = "=".to_owned();
+                    text = edit.text.clone();
+                    self.edit_cursor = 1;
+                    self.pending_cursor = Some(1);
+                }
             } else {
                 // 对齐 Web：点击 fx 直接从「=」开始，而不是把等号拼到现有值后面。
                 self.start_edit_with_focus(active, Some("=".to_owned()), EditFocus::FormulaBar);
@@ -4568,29 +4759,73 @@ impl GridSheetApp {
         let Some(draft) = self.link_draft.clone() else {
             return;
         };
+        let theme = self.theme;
         let sheet_name = self
             .model
             .get_sheet(&draft.sheet_id)
             .map(|sheet| sheet.name.clone())
             .unwrap_or_else(|| "?".to_owned());
+        let target_name = self
+            .model
+            .get_sheet(&self.model.active_sheet_id)
+            .map(|sheet| sheet.name.clone())
+            .unwrap_or_default();
+        let range = self.model.primary_range();
+        let target_valid = self.model.active_sheet_id != draft.sheet_id && range.c1 == range.c2;
         ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            egui::Frame::NONE
+                .fill(panel_fill(&theme))
+                .stroke(Stroke::new(1.0, theme.border))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} 关联", egui_phosphor::regular::LINK))
+                            .size(10.5)
+                            .color(theme.text),
+                    );
+                });
             ui.label(
                 RichText::new(format!(
-                    "关联源：{} {}（第 {}–{} 行）—— 切换到目标工作表并选择目标列",
+                    "源：{} {} · 第 {}–{} 行",
                     sheet_name,
                     cell_label(0, draft.col),
                     draft.r1 + 1,
                     draft.r2 + 1
                 ))
                 .size(11.0)
-                .color(self.theme.text),
+                .color(theme.text),
             );
-            if ui.button("建立关联").clicked() {
-                self.confirm_link();
+            ui.label(RichText::new("→").size(11.0).color(theme.header_text));
+            if target_valid {
+                ui.label(
+                    RichText::new(format!(
+                        "目标：{} {} · 第 {}–{} 行",
+                        target_name,
+                        cell_label(0, range.c1),
+                        range.r1 + 1,
+                        range.r2 + 1
+                    ))
+                    .size(11.0)
+                    .color(theme.text),
+                );
+            } else {
+                ui.label(
+                    RichText::new("切换到目标工作表并框选一列")
+                        .size(11.0)
+                        .color(theme.header_text),
+                );
             }
-            if ui.button("取消").clicked() {
-                self.link_draft = None;
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if web_button(ui, &theme, "建立关联", false, true, target_valid).clicked() {
+                    self.confirm_link();
+                }
+                if web_button(ui, &theme, "取消", false, false, true).clicked() {
+                    self.link_draft = None;
+                }
+            });
         });
     }
 
@@ -4822,7 +5057,7 @@ impl eframe::App for GridSheetApp {
             .show(ui, |ui| self.status_bar(ui));
         if self.link_draft.is_some() {
             egui::Panel::bottom("relation")
-                .exact_size(30.0)
+                .exact_size(38.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(soft_bg)
@@ -5332,6 +5567,123 @@ fn color_action_button(ui: &mut Ui, theme: &GridTheme, kind: ColorKind, width: f
     response.clicked()
 }
 
+/// 「自定义…」色块的持久展开状态（按文字/填充分开记）。
+fn custom_color_id(kind: ColorKind) -> egui::Id {
+    egui::Id::new(match kind {
+        ColorKind::Text => "color-custom-text",
+        ColorKind::Fill => "color-custom-fill",
+    })
+}
+
+/// 取色器拖动过程中的实时颜色（关闭时清除）。
+fn custom_color_value_id(kind: ColorKind) -> egui::Id {
+    custom_color_id(kind).with("value")
+}
+
+/// 取色器自上次落盘后是否有未应用的改动。
+fn custom_color_dirty_id(kind: ColorKind) -> egui::Id {
+    custom_color_id(kind).with("dirty")
+}
+
+/// 可点击的「自定义…」色块：整行（色块 + 文案）都能点开内嵌取色器。
+fn custom_color_button(
+    ui: &mut Ui,
+    theme: &GridTheme,
+    rgb: [u8; 3],
+    expanded: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(112.0, 28.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(2),
+        if response.hovered() || expanded {
+            hover_bg(theme)
+        } else {
+            panel_fill(theme)
+        },
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(
+            1.0,
+            if response.hovered() || expanded {
+                theme.text
+            } else {
+                theme.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let swatch = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    painter.rect_filled(
+        swatch,
+        CornerRadius::same(2),
+        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+    );
+    painter.rect_stroke(
+        swatch,
+        CornerRadius::same(2),
+        Stroke::new(1.0, theme.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        egui::pos2(swatch.right() + 7.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "自定义…",
+        FontId::new(11.5, FontFamily::Proportional),
+        theme.text,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 导入对话框里的整行复选框：整行可点，悬停给出浅灰底。
+fn checkbox_row(ui: &mut Ui, theme: &GridTheme, label: &str, checked: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(2), hover_bg(theme));
+    }
+    let box_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 13.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
+    painter.rect_filled(
+        box_rect,
+        CornerRadius::same(2),
+        if checked {
+            theme.text
+        } else {
+            panel_fill(theme)
+        },
+    );
+    painter.rect_stroke(
+        box_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, if checked { theme.text } else { theme.border }),
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        let stroke = Stroke::new(1.6, app_fg(theme));
+        let point = |dx: f32, dy: f32| egui::pos2(box_rect.left() + dx, box_rect.top() + dy);
+        painter.line_segment([point(3.0, 7.2), point(5.8, 10.0)], stroke);
+        painter.line_segment([point(5.8, 10.0), point(10.8, 3.9)], stroke);
+    }
+    painter.text(
+        egui::pos2(box_rect.right() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(11.5, FontFamily::Proportional),
+        theme.text,
+    );
+    response.clicked()
+}
+
 /// 色板浮层（对齐 Web ColorMenu：标题 + 自动/无填充 + 自定义 + 主题/标准颜色）。
 fn color_panel(
     ui: &mut Ui,
@@ -5351,6 +5703,10 @@ fn color_panel(
         .color(theme.text),
     );
     ui.add_space(6.0);
+    let mut custom_open = ui.ctx().data(|data| {
+        data.get_temp::<bool>(custom_color_id(kind))
+            .unwrap_or(false)
+    });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if color_action_button(
@@ -5362,24 +5718,65 @@ fn color_panel(
             choice = Some(ColorChoice::Clear);
             ui.close();
         }
-        let mut rgb = hex_to_srgb(current);
-        egui::Frame::NONE
-            .fill(panel_fill(theme))
-            .stroke(Stroke::new(1.0, theme.border))
-            .corner_radius(CornerRadius::same(2))
-            .inner_margin(Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.spacing_mut().interact_size = Vec2::splat(16.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                        choice = Some(ColorChoice::Set(srgb_to_hex(rgb)));
-                        ui.close();
-                    }
-                    ui.label(RichText::new("自定义…").size(11.5).color(theme.text));
+        let rgb = hex_to_srgb(current);
+        if custom_color_button(ui, theme, rgb, custom_open).clicked() {
+            custom_open = !custom_open;
+            if custom_open {
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(custom_color_value_id(kind), rgb);
+                    data.insert_temp(custom_color_id(kind), true);
+                    data.remove::<bool>(custom_color_dirty_id(kind));
                 });
-            });
+            } else {
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(custom_color_id(kind), false));
+            }
+        }
     });
+    if custom_open {
+        ui.add_space(6.0);
+        let value_id = custom_color_value_id(kind);
+        let dirty_id = custom_color_dirty_id(kind);
+        // 取色器在拖动过程中要沿用上一帧的颜色，否则每帧从单元格旧颜色重新开始会丢状态。
+        let rgb = ui
+            .ctx()
+            .data(|data| data.get_temp::<[u8; 3]>(value_id))
+            .unwrap_or_else(|| hex_to_srgb(current));
+        let mut color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        let changed = egui::color_picker::color_picker_color32(
+            ui,
+            &mut color,
+            egui::color_picker::Alpha::Opaque,
+        );
+        let mut dirty = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(dirty_id).unwrap_or(false));
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(value_id, [color.r(), color.g(), color.b()]);
+            if changed {
+                data.insert_temp(dirty_id, true);
+            }
+        });
+        if changed {
+            dirty = true;
+        }
+        // 拖动取色时先不落盘，松手（或键盘输入）后再应用，避免每帧写样式刷满撤销栈。
+        let released = ui.input(|i| i.pointer.any_released());
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        if dirty && (released || !pointer_down) {
+            choice = Some(ColorChoice::Set(srgb_to_hex([
+                color.r(),
+                color.g(),
+                color.b(),
+            ])));
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(custom_color_id(kind), false);
+                data.remove::<[u8; 3]>(value_id);
+                data.remove::<bool>(dirty_id);
+            });
+            ui.close();
+        }
+    }
     ui.add_space(6.0);
     ui.label(
         RichText::new("主题颜色")
@@ -5608,6 +6005,9 @@ fn configure_style(ctx: &egui::Context, theme: &GridTheme) {
     ]
     .into();
     ctx.set_style_of(theme_kind, style);
+    // 只写 style_of 不会切换当前激活的主题；暗色模式下 egui 仍会用浅色视觉，
+    // 工具栏图标、下拉框、输入框就变成「深底深字」看不清。
+    ctx.set_theme(theme_kind);
 }
 
 // Keep imports used by later milestones.
