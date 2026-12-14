@@ -14,7 +14,7 @@ export function FormulaBar() {
   const [nameDraft, setNameDraft] = useState(label)
   const [caret, setCaret] = useState<number | null>(null)
   const nameRef = useRef<HTMLInputElement>(null)
-  const inputRef = useRef<HTMLInputElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
 
   const acceptSuggestion = (next: string, nextCaret: number) => {
     const current = useEditorStore.getState().edit
@@ -59,6 +59,13 @@ export function FormulaBar() {
 
   const value = edit ? edit.value : model.inputOf(model.sheet, active.r, active.c)
 
+  // 切换到其他单元格时把长内容滚回顶部，避免沿用上一个单元格的滚动位置
+  useEffect(() => {
+    const input = inputRef.current
+    if (!input || document.activeElement === input) return
+    input.scrollTop = 0
+  }, [label, rev, activeSheetId])
+
   return (
     <div className="formula-bar">
       <input
@@ -95,10 +102,11 @@ export function FormulaBar() {
         fx
       </button>
       <span className="formula-divider" />
-      <input
+      <textarea
         ref={inputRef}
         className="formula-input"
         value={value}
+        rows={3}
         spellCheck={false}
         placeholder="输入内容，或以 = 开头使用公式，例如 =SUM(A1:A10)"
         onChange={(event) => {
@@ -129,7 +137,22 @@ export function FormulaBar() {
         }}
         onKeyDown={(event) => {
           if (autocomplete.onKeyDown(event)) return
-          if (event.key === 'Enter') {
+          if (event.key === 'Enter' && event.altKey) {
+            // Alt+Enter 在公式栏内换行（普通 Enter 仍为确认）
+            event.preventDefault()
+            const start = event.currentTarget.selectionStart ?? value.length
+            const end = event.currentTarget.selectionEnd ?? start
+            const next = value.slice(0, start) + '\n' + value.slice(end)
+            const current = useEditorStore.getState().edit
+            if (current) store.updateEdit(next)
+            else store.startEdit(active.r, active.c, next, 'formula-bar')
+            const caretNext = start + 1
+            setCaret(caretNext)
+            syncEditSelection(caretNext)
+            requestAnimationFrame(() => {
+              inputRef.current?.setSelectionRange(caretNext, caretNext)
+            })
+          } else if (event.key === 'Enter') {
             event.preventDefault()
             store.commitEdit(event.shiftKey ? 'up' : 'down')
           } else if (event.key === 'Tab') {
@@ -140,12 +163,12 @@ export function FormulaBar() {
             store.cancelEdit()
           }
         }}
-      />
+      ></textarea>
       <span className="formula-hint">
         {autocomplete.items.length
           ? '↑↓ 选择 · Enter 插入 · Esc 关闭'
           : edit
-            ? 'Enter 确认 · Esc 取消'
+            ? 'Enter 确认 · Alt+Enter 换行 · Esc 取消'
             : '支持 =SUM(A1:A10) 等 Excel 公式'}
       </span>
       <FormulaSuggest {...autocomplete} />
