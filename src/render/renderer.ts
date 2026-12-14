@@ -448,14 +448,21 @@ export class GridRenderer {
     if (c >= fc) {
       const x = this.colX(c)
       const w = this.colWidth(c)
+      // 单元格比可视区还宽时（如拉得很宽的 B 列）只对齐左边界：
+      // 否则“左边界可见”和“右边界可见”会互相覆盖，按上下键就会来回横向跳动
       if (x < leftBound) this.scrollX += x - leftBound
-      else if (x + w > rightBound) this.scrollX += x + w - rightBound
+      else if (w > rightBound - leftBound) {
+        if (x > rightBound) this.scrollX += x - leftBound
+      } else if (x + w > rightBound) this.scrollX += x + w - rightBound
     }
     if (r >= fr) {
       const y = this.rowY(r)
       const h = this.rowHeight(r)
+      // 纵向同理：行高超过可视区时只对齐上边界，避免按左右键时纵向跳动
       if (y < topBound) this.scrollY += y - topBound
-      else if (y + h > bottomBound) this.scrollY += y + h - bottomBound
+      else if (h > bottomBound - topBound) {
+        if (y > bottomBound) this.scrollY += y - topBound
+      } else if (y + h > bottomBound) this.scrollY += y + h - bottomBound
     }
     // 目标单元格可能在已用区域之外，临时扩展滚动范围以保证能滚动到它
     this.navScrollX = Math.max(this.navScrollX, this.scrollX)

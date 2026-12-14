@@ -196,6 +196,39 @@ try {
   const jumpedBack = await page.evaluate(() => window.__gridsheet.model.sheet.name)
   if (jumpedBack !== linked.a) throw new Error('Alt+← 返回失败：' + jumpedBack)
 
+  // 宽列超出视口时，上下键不应带动横向滚动（回归：B 列很宽时每按一次方向键视图横跳）
+  const wideCol = await page.evaluate(() => {
+    const { model, store, getRenderer } = window.__gridsheet
+    const renderer = getRenderer()
+    const prev = {
+      width: model.sheet.colAxis.size(1),
+      active: { ...model.selection.active },
+      scrollX: renderer.scrollX,
+      scrollY: renderer.scrollY,
+    }
+    model.setColWidth(1, 2400)
+    renderer.scrollToCell(300, 1)
+    store.getState().selectCell(300, 1)
+    return { ...prev, wideScrollX: renderer.scrollX }
+  })
+  const wideXs = []
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press(i < 4 ? 'ArrowDown' : 'ArrowUp')
+    await page.waitForTimeout(60)
+    wideXs.push(await page.evaluate(() => Math.round(window.__gridsheet.getRenderer().scrollX)))
+  }
+  const wideActive = await page.evaluate(() => window.__gridsheet.model.selection.active.r)
+  if (wideActive === 300) throw new Error('方向键未移动选区')
+  if (new Set(wideXs).size !== 1 || wideXs[0] !== Math.round(wideCol.wideScrollX)) {
+    throw new Error('宽列下上下键带动横向滚动：' + JSON.stringify(wideXs))
+  }
+  await page.evaluate((prev) => {
+    const { model, store, getRenderer } = window.__gridsheet
+    model.setColWidth(1, prev.width)
+    store.getState().selectCell(prev.active.r, prev.active.c)
+    getRenderer().setScroll(prev.scrollX, prev.scrollY)
+  }, wideCol)
+
   if (errors.length) throw new Error('页面错误：\n' + errors.join('\n'))
   if (screenshot) {
     fs.mkdirSync('shots', { recursive: true })
