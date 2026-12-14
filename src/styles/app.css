@@ -452,10 +452,28 @@ button {
   flex-shrink: 0;
 }
 
+.formula-field {
+  flex: 1;
+  min-width: 0;
+  height: 64px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 1px solid var(--panel-border);
+  border-radius: 2px;
+  background: var(--panel-bg);
+}
+
+.formula-field:focus-within {
+  border-color: var(--accent);
+}
+
 .formula-input {
   flex: 1;
-  height: 62px;
-  padding: 4px 0;
+  min-width: 0;
+  height: 54px;
+  padding: 0;
   border: none;
   background: transparent;
   outline: none;
