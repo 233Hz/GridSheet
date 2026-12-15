@@ -491,6 +491,10 @@ button {
   letter-spacing: 0.01em;
 }
 
+.formula-input:focus-visible {
+  outline: none;
+}
+
 .formula-input::placeholder {
   color: var(--muted-2);
 }
@@ -499,8 +503,7 @@ button {
   font-size: 11px;
   line-height: 14px;
   color: var(--muted-2);
-  text-align: right;
-  padding-right: 2px;
+  text-align: left;
   flex-shrink: 0;
 }
 
