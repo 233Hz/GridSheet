@@ -103,75 +103,77 @@ export function FormulaBar() {
       </button>
       <span className="formula-divider" />
       <div
-        className="formula-field"
+        className="formula-editor"
         onMouseDown={(event) => {
           if (event.target === inputRef.current) return
           event.preventDefault()
           inputRef.current?.focus()
         }}
       >
-        <textarea
-          ref={inputRef}
-          className="formula-input"
-          value={value}
-          rows={3}
-          spellCheck={false}
-          placeholder="输入内容，或以 = 开头使用公式，例如 =SUM(A1:A10)"
-          onChange={(event) => {
-            const next = event.target.value
-            const current = useEditorStore.getState().edit
-            if (current) store.updateEdit(next)
-            else store.startEdit(active.r, active.c, next, 'formula-bar')
-            setCaret(event.target.selectionStart)
-            syncEditSelection(event.target.selectionStart ?? 0, event.target.selectionEnd ?? 0)
-          }}
-          onSelect={(event) => {
-            setCaret(event.currentTarget.selectionStart)
-            syncEditSelection(
-              event.currentTarget.selectionStart ?? 0,
-              event.currentTarget.selectionEnd ?? 0,
-            )
-          }}
-          onFocus={() => {
-            const current = useEditorStore.getState().edit
-            if (!current) store.startEdit(active.r, active.c, undefined, 'formula-bar')
-            const caretNow = inputRef.current?.selectionStart ?? null
-            setCaret(caretNow)
-            if (caretNow !== null) syncEditSelection(caretNow)
-          }}
-          onBlur={() => {
-            const current = useEditorStore.getState().edit
-            if (current && current.source === 'formula-bar') store.commitEdit('none')
-          }}
-          onKeyDown={(event) => {
-            if (autocomplete.onKeyDown(event)) return
-            if (event.key === 'Enter' && event.altKey) {
-              // Alt+Enter 在公式栏内换行（普通 Enter 仍为确认）
-              event.preventDefault()
-              const start = event.currentTarget.selectionStart ?? value.length
-              const end = event.currentTarget.selectionEnd ?? start
-              const next = value.slice(0, start) + '\n' + value.slice(end)
+        <div className="formula-field">
+          <textarea
+            ref={inputRef}
+            className="formula-input"
+            value={value}
+            rows={3}
+            spellCheck={false}
+            placeholder="输入内容，或以 = 开头使用公式，例如 =SUM(A1:A10)"
+            onChange={(event) => {
+              const next = event.target.value
               const current = useEditorStore.getState().edit
               if (current) store.updateEdit(next)
               else store.startEdit(active.r, active.c, next, 'formula-bar')
-              const caretNext = start + 1
-              setCaret(caretNext)
-              syncEditSelection(caretNext)
-              requestAnimationFrame(() => {
-                inputRef.current?.setSelectionRange(caretNext, caretNext)
-              })
-            } else if (event.key === 'Enter') {
-              event.preventDefault()
-              store.commitEdit(event.shiftKey ? 'up' : 'down')
-            } else if (event.key === 'Tab') {
-              event.preventDefault()
-              store.commitEdit(event.shiftKey ? 'left' : 'right')
-            } else if (event.key === 'Escape') {
-              event.preventDefault()
-              store.cancelEdit()
-            }
-          }}
-        ></textarea>
+              setCaret(event.target.selectionStart)
+              syncEditSelection(event.target.selectionStart ?? 0, event.target.selectionEnd ?? 0)
+            }}
+            onSelect={(event) => {
+              setCaret(event.currentTarget.selectionStart)
+              syncEditSelection(
+                event.currentTarget.selectionStart ?? 0,
+                event.currentTarget.selectionEnd ?? 0,
+              )
+            }}
+            onFocus={() => {
+              const current = useEditorStore.getState().edit
+              if (!current) store.startEdit(active.r, active.c, undefined, 'formula-bar')
+              const caretNow = inputRef.current?.selectionStart ?? null
+              setCaret(caretNow)
+              if (caretNow !== null) syncEditSelection(caretNow)
+            }}
+            onBlur={() => {
+              const current = useEditorStore.getState().edit
+              if (current && current.source === 'formula-bar') store.commitEdit('none')
+            }}
+            onKeyDown={(event) => {
+              if (autocomplete.onKeyDown(event)) return
+              if (event.key === 'Enter' && event.altKey) {
+                // Alt+Enter 在公式栏内换行（普通 Enter 仍为确认）
+                event.preventDefault()
+                const start = event.currentTarget.selectionStart ?? value.length
+                const end = event.currentTarget.selectionEnd ?? start
+                const next = value.slice(0, start) + '\n' + value.slice(end)
+                const current = useEditorStore.getState().edit
+                if (current) store.updateEdit(next)
+                else store.startEdit(active.r, active.c, next, 'formula-bar')
+                const caretNext = start + 1
+                setCaret(caretNext)
+                syncEditSelection(caretNext)
+                requestAnimationFrame(() => {
+                  inputRef.current?.setSelectionRange(caretNext, caretNext)
+                })
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                store.commitEdit(event.shiftKey ? 'up' : 'down')
+              } else if (event.key === 'Tab') {
+                event.preventDefault()
+                store.commitEdit(event.shiftKey ? 'left' : 'right')
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                store.cancelEdit()
+              }
+            }}
+          ></textarea>
+        </div>
         <span className="formula-hint">
           {autocomplete.items.length
             ? '↑↓ 选择 · Enter 插入 · Esc 关闭'
