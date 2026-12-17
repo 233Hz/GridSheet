@@ -53,6 +53,9 @@ export class EditorInteractions {
   private renderer: GridRenderer
   private drag: DragState | null = null
   private detachFns: Array<() => void> = []
+  private pointer: { x: number; y: number } | null = null
+  private autoScrollRaf = 0
+  private autoScrollLast = 0
 
   constructor(canvas: HTMLCanvasElement, renderer: GridRenderer) {
     this.canvas = canvas
@@ -100,6 +103,8 @@ export class EditorInteractions {
     }
     const onBlur = () => {
       this.drag = null
+      this.pointer = null
+      this.stopAutoScroll()
       if (this.renderer.altDown) {
         this.renderer.altDown = false
         this.renderer.requestDraw()
@@ -150,6 +155,8 @@ export class EditorInteractions {
     for (const fn of this.detachFns) fn()
     this.detachFns = []
     this.drag = null
+    this.pointer = null
+    this.stopAutoScroll()
   }
 
   private local(e: MouseEvent | PointerEvent): { x: number; y: number } {
@@ -372,9 +379,18 @@ export class EditorInteractions {
       return
     }
 
-    switch (this.drag.kind) {
+    this.pointer = { x, y }
+    this.updateDrag(x, y)
+    this.syncAutoScroll()
+  }
+
+  private updateDrag(x: number, y: number, scale = 1): void {
+    const drag = this.drag
+    if (!drag) return
+    const model = getModel()
+    switch (drag.kind) {
       case 'select': {
-        this.autoScroll(x, y)
+        this.autoScroll(x, y, scale)
         const r = this.renderer.rowAt(y)
         const c = this.renderer.colAt(x)
         if (r !== null && c !== null) {
@@ -383,14 +399,14 @@ export class EditorInteractions {
         break
       }
       case 'formulaPoint': {
-        this.autoScroll(x, y)
+        this.autoScroll(x, y, scale)
         const r = this.renderer.rowAt(y)
         const c = this.renderer.colAt(x)
         if (r !== null && c !== null) {
           const pos = model.normalizePos(r, c)
           this.renderer.pointRange = normRange(
-            this.drag.anchor.r,
-            this.drag.anchor.c,
+            drag.anchor.r,
+            drag.anchor.c,
             pos.r,
             pos.c,
           )
@@ -399,17 +415,17 @@ export class EditorInteractions {
         break
       }
       case 'fill': {
-        this.autoScroll(x, y)
+        this.autoScroll(x, y, scale)
         const r = this.renderer.rowAt(y) ?? 0
         const c = this.renderer.colAt(x) ?? 0
-        const preview = this.fillTarget(this.drag.source, r, c)
-        this.drag.preview = preview
+        const preview = this.fillTarget(drag.source, r, c)
+        drag.preview = preview
         this.renderer.fillPreview = preview
         this.renderer.requestDraw()
         break
       }
       case 'paint': {
-        this.autoScroll(x, y)
+        this.autoScroll(x, y, scale)
         const r = this.renderer.rowAt(y)
         const c = this.renderer.colAt(x)
         if (r !== null && c !== null) {
@@ -418,70 +434,71 @@ export class EditorInteractions {
         break
       }
       case 'colSelect': {
-        if (x < 52 + 24) this.renderer.scrollBy(-24, 0)
-        else if (x > this.renderer.width - 24) this.renderer.scrollBy(24, 0)
+        if (x < 52 + 24) this.renderer.scrollBy(-24 * scale, 0)
+        else if (x > this.renderer.width - 24) this.renderer.scrollBy(24 * scale, 0)
         const c = this.renderer.colAt(Math.max(52, Math.min(x, this.renderer.width - 2)))
         if (c !== null) {
           model.selectCols(
-            Math.min(this.drag.anchor, c),
-            Math.max(this.drag.anchor, c),
+            Math.min(drag.anchor, c),
+            Math.max(drag.anchor, c),
           )
         }
         break
       }
       case 'rowSelect': {
-        if (y < 30 + 24) this.renderer.scrollBy(0, -24)
-        else if (y > this.renderer.height - 24) this.renderer.scrollBy(0, 24)
+        if (y < 30 + 24) this.renderer.scrollBy(0, -24 * scale)
+        else if (y > this.renderer.height - 24) this.renderer.scrollBy(0, 24 * scale)
         const r = this.renderer.rowAt(Math.max(30, Math.min(y, this.renderer.height - 2)))
         if (r !== null) {
           model.selectRows(
-            Math.min(this.drag.anchor, r),
-            Math.max(this.drag.anchor, r),
+            Math.min(drag.anchor, r),
+            Math.max(drag.anchor, r),
           )
         }
         break
       }
       case 'colResize': {
-        const delta = (x - this.drag.startX) / this.renderer.zoom
-        const size = clamp(Math.round(this.drag.initialSize + delta), 24, 2000)
-        this.drag.size = size
-        const count = this.drag.cols.length
+        const delta = (x - drag.startX) / this.renderer.zoom
+        const size = clamp(Math.round(drag.initialSize + delta), 24, 2000)
+        drag.size = size
+        const count = drag.cols.length
         this.renderer.resizeGuide = {
           axis: 'col',
-          index: this.drag.col,
-          pos: this.renderer.colX(this.drag.col) + size * this.renderer.zoom,
+          index: drag.col,
+          pos: this.renderer.colX(drag.col) + size * this.renderer.zoom,
           label: count > 1 ? `${count} 列 · ${size} px` : `${size} px`,
         }
         this.renderer.requestDraw()
         break
       }
       case 'rowResize': {
-        const delta = (y - this.drag.startY) / this.renderer.zoom
-        const size = clamp(Math.round(this.drag.initialSize + delta), 18, 1000)
-        this.drag.size = size
-        const count = this.drag.rows.length
+        const delta = (y - drag.startY) / this.renderer.zoom
+        const size = clamp(Math.round(drag.initialSize + delta), 18, 1000)
+        drag.size = size
+        const count = drag.rows.length
         this.renderer.resizeGuide = {
           axis: 'row',
-          index: this.drag.row,
-          pos: this.renderer.rowY(this.drag.row) + size * this.renderer.zoom,
+          index: drag.row,
+          pos: this.renderer.rowY(drag.row) + size * this.renderer.zoom,
           label: count > 1 ? `${count} 行 · ${size} px` : `${size} px`,
         }
         this.renderer.requestDraw()
         break
       }
       case 'hScroll':
-        this.renderer.scrollFromHScrollbar(x, this.drag.grab)
+        this.renderer.scrollFromHScrollbar(x, drag.grab)
         break
       case 'vScroll':
-        this.renderer.scrollFromVScrollbar(y, this.drag.grab)
+        this.renderer.scrollFromVScrollbar(y, drag.grab)
         break
     }
-    void store
   }
 
   private handlePointerUp(e: PointerEvent): void {
     const drag = this.drag
     this.drag = null
+    this.pointer = null
+    this.stopAutoScroll()
     if (!drag) return
     const store = useEditorStore.getState()
     try {
@@ -536,7 +553,7 @@ export class EditorInteractions {
     return { r1: source.r1, c1: c, r2: source.r2, c2: source.c1 - 1 }
   }
 
-  private autoScroll(x: number, y: number): void {
+  private autoScrollDelta(x: number, y: number): { dx: number; dy: number } {
     const edge = 26
     let dx = 0
     let dy = 0
@@ -544,7 +561,63 @@ export class EditorInteractions {
     else if (x > this.renderer.width - edge) dx = 24
     if (y < 30 + edge) dy = -24
     else if (y > this.renderer.height - edge) dy = 24
-    if (dx || dy) this.renderer.scrollBy(dx, dy)
+    return { dx, dy }
+  }
+
+  private autoScroll(x: number, y: number, scale = 1): void {
+    const { dx, dy } = this.autoScrollDelta(x, y)
+    if (dx || dy) this.renderer.scrollBy(dx * scale, dy * scale)
+  }
+
+  /** 指针停在滚动边缘时是否应持续自动滚动 */
+  private inAutoScrollEdge(x: number, y: number): boolean {
+    const drag = this.drag
+    if (!drag) return false
+    switch (drag.kind) {
+      case 'select':
+      case 'formulaPoint':
+      case 'fill':
+      case 'paint': {
+        const { dx, dy } = this.autoScrollDelta(x, y)
+        return dx !== 0 || dy !== 0
+      }
+      case 'colSelect':
+        return x < 52 + 24 || x > this.renderer.width - 24
+      case 'rowSelect':
+        return y < 30 + 24 || y > this.renderer.height - 24
+      default:
+        return false
+    }
+  }
+
+  /** 拖拽期间每帧驱动一次，保证鼠标停在边缘不动时也能持续滚动 */
+  private syncAutoScroll(): void {
+    if (!this.drag || !this.pointer || !this.inAutoScrollEdge(this.pointer.x, this.pointer.y)) {
+      this.stopAutoScroll()
+      return
+    }
+    if (this.autoScrollRaf) return
+    this.autoScrollLast = 0
+    const tick = (now: number) => {
+      this.autoScrollRaf = 0
+      const pointer = this.pointer
+      if (!this.drag || !pointer || !this.inAutoScrollEdge(pointer.x, pointer.y)) return
+      const dt = this.autoScrollLast ? clamp(now - this.autoScrollLast, 1, 50) : 16.67
+      this.autoScrollLast = now
+      this.updateDrag(pointer.x, pointer.y, dt / 16.67)
+      if (this.drag && this.inAutoScrollEdge(pointer.x, pointer.y)) {
+        this.autoScrollRaf = requestAnimationFrame(tick)
+      }
+    }
+    this.autoScrollRaf = requestAnimationFrame(tick)
+  }
+
+  private stopAutoScroll(): void {
+    if (this.autoScrollRaf) {
+      cancelAnimationFrame(this.autoScrollRaf)
+      this.autoScrollRaf = 0
+    }
+    this.autoScrollLast = 0
   }
 
   /** 多选整列后拖动列宽：所有选中的整列一起调整；否则只调整当前列 */
