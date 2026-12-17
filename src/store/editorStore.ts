@@ -24,6 +24,7 @@ import {
   rangeToTSV,
 } from '../core/clipboard'
 import { mergeStyle } from '../core/style'
+import { buildRingLayout, ringColor, squareSizeForCount } from '../core/ringLayout'
 import { analyzeDuplicates } from '../core/duplicates'
 import type { DupAnalysis, DupInputCell, DupMode, DupScope } from '../core/duplicates'
 import { createMainThreadYielder } from '../core/schedule'
@@ -104,6 +105,13 @@ export interface CompareDraft {
   range: Range
 }
 
+/** 环形方阵：已记录源区域，等待框选 N×N 目标区域 */
+export interface RingLayoutDraft {
+  sheetId: string
+  range: Range
+  size: number
+}
+
 /** 唯一值 / 重复值校验的会话状态 */
 export interface DupCheckState {
   open: boolean
@@ -167,6 +175,7 @@ export interface EditorState {
   filterMenu: FilterMenuState | null
   compare: CompareState | null
   compareDraft: CompareDraft | null
+  ringLayoutDraft: RingLayoutDraft | null
   dup: DupCheckState | null
   importDialog: ImportDialogState | null
   linkDraft: LinkSide | null
@@ -250,6 +259,11 @@ export interface EditorState {
   confirmCompare: () => void
   cancelCompare: () => void
   closeCompare: () => void
+
+  // 环形方阵
+  toggleRingLayout: () => void
+  finishRingLayout: (range: Range) => void
+  cancelRingLayout: () => void
 
   // 唯一值 / 重复值校验
   openDupCheck: (mode?: DupMode) => void
@@ -855,6 +869,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       filterMenu: null,
       compare: null,
       compareDraft: null,
+      ringLayoutDraft: null,
       dup: null,
       importDialog: null,
       linkDraft: null,
@@ -922,6 +937,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     filterMenu: null,
     compare: null,
     compareDraft: null,
+    ringLayoutDraft: null,
     dup: null,
     importDialog: null,
     linkDraft: null,
@@ -1282,6 +1298,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const active = model.selection.active
       set({
         formatPainter: { ...model.styleOf(model.sheet, active.r, active.c) },
+        ringLayoutDraft: null,
         contextMenu: null,
       })
       notify('格式刷已启用：点击目标单元格应用格式')
@@ -1701,6 +1718,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       set({
         compareDraft: { sheetId: model.activeSheetId, range: { ...range } },
         compare: null,
+        ringLayoutDraft: null,
         linkDraft: null,
         filterMenu: null,
         contextMenu: null,
@@ -1733,6 +1751,97 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
     closeCompare: () => {
       if (get().compare) set({ compare: null })
+    },
+
+    // ------------------------------------------------------------------ 环形方阵
+
+    toggleRingLayout: () => {
+      if (get().ringLayoutDraft) {
+        set({ ringLayoutDraft: null })
+        notify('已取消环形方阵')
+        return
+      }
+      commitPending()
+      const model = getModel()
+      const range = model.primaryRange
+      const count = (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1)
+      const size = squareSizeForCount(count)
+      if (size === null) {
+        notify('请先框选 N×N 个数据（例如 36 个数字对应 6×6）')
+        return
+      }
+      set({
+        ringLayoutDraft: { sheetId: model.activeSheetId, range: { ...range }, size },
+        formatPainter: null,
+        compareDraft: null,
+        linkDraft: null,
+        filterMenu: null,
+        contextMenu: null,
+        find: { ...get().find, open: false },
+      })
+      notify(`已记录 ${count} 个数据，请框选 ${size}×${size} 目标区域`)
+    },
+
+    finishRingLayout: (range) => {
+      const draft = get().ringLayoutDraft
+      if (!draft) return
+      const model = getModel()
+      if (model.activeSheetId !== draft.sheetId) {
+        set({ ringLayoutDraft: null })
+        notify('已取消环形方阵：请在源数据所在工作表框选目标区域')
+        return
+      }
+      const rows = range.r2 - range.r1 + 1
+      const cols = range.c2 - range.c1 + 1
+      if (rows !== draft.size || cols !== draft.size) {
+        notify(`目标区域需为 ${draft.size}×${draft.size}，当前为 ${rows}×${cols}`)
+        return
+      }
+      commitPending()
+      const sheet = model.sheet
+      // 先读取全部源单元格，避免源区域与目标区域重叠时被覆盖
+      const source: Array<{ r: number; c: number; cell: Cell | null }> = []
+      for (let r = draft.range.r1; r <= draft.range.r2; r++) {
+        for (let c = draft.range.c1; c <= draft.range.c2; c++) {
+          const cell = sheet.get(r, c)
+          source.push({ r, c, cell: cell ? { v: cell.v, f: cell.f, s: cell.s } : null })
+        }
+      }
+      const layout = buildRingLayout(draft.size)
+      const drafts = new Map<number, CellDraft>()
+      const sourceStyleIds = new Map<number, number>()
+      for (const item of layout) {
+        const src = source[item.order]
+        if (!src) continue
+        const color = ringColor(item.ring)
+        // 源区域按所属圈层着色，便于对应
+        if (!sourceStyleIds.has(item.order)) {
+          const baseStyle = model.workbook.styles.get(src.cell?.s)
+          const styleId = model.workbook.styles.intern(mergeStyle(baseStyle, { bg: color }))
+          sourceStyleIds.set(item.order, styleId)
+          const cell: Cell | null = src.cell ? { ...src.cell, s: styleId } : { s: styleId }
+          drafts.set(src.r * MAX_COLS + src.c, { r: src.r, c: src.c, cell })
+        }
+        const tr = range.r1 + item.r
+        const tc = range.c1 + item.c
+        const copied = copyCellForFill(src.cell, tr - src.r, tc - src.c)
+        const baseStyle = model.workbook.styles.get(copied?.s)
+        const styleId = model.workbook.styles.intern(mergeStyle(baseStyle, { bg: color }))
+        const cell: Cell = copied ? { ...copied, s: styleId } : { s: styleId }
+        drafts.set(tr * MAX_COLS + tc, { r: tr, c: tc, cell })
+      }
+      model.writeCells(sheet, [...drafts.values()], '环形方阵')
+      model.selectRange(range)
+      set({ ringLayoutDraft: null, contextMenu: null })
+      rendererRef?.ensureVisible(range.r1, range.c1)
+      rendererRef?.requestDraw()
+      notify(`已生成 ${draft.size}×${draft.size} 环形方阵`)
+    },
+
+    cancelRingLayout: () => {
+      if (!get().ringLayoutDraft) return
+      set({ ringLayoutDraft: null })
+      notify('已取消环形方阵')
     },
 
     // ------------------------------------------------------------------ 唯一值 / 重复值校验
@@ -1784,6 +1893,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         filterMenu: null,
         compare: null,
         compareDraft: null,
+        ringLayoutDraft: null,
         formatPainter: null,
         linkDraft: null,
         find: { ...get().find, open: false },
@@ -1876,6 +1986,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         filterMenu: null,
         compare: null,
         compareDraft: null,
+        ringLayoutDraft: null,
         formatPainter: null,
         find: { ...get().find, open: false },
       })
@@ -1979,11 +2090,13 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const draft = get().linkDraft
       const compare = get().compare
       const compareDraft = get().compareDraft
+      const ringDraft = get().ringLayoutDraft
       if (get().dup?.sheetId === id) get().closeDupCheck()
       set({
         linkDraft: draft?.sheetId === id ? null : draft,
         linkHistory: get().linkHistory.filter((jump) => jump.sheetId !== id),
         compareDraft: compareDraft?.sheetId === id ? null : compareDraft,
+        ringLayoutDraft: ringDraft?.sheetId === id ? null : ringDraft,
         compare:
           compare && (compare.aSheetId === id || compare.bSheetId === id) ? null : compare,
       })
@@ -2030,6 +2143,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         perfLogIfSlow('switch: commitEdit', commitStart, 2)
       }
       if (get().formatPainter) set({ formatPainter: null })
+      if (get().ringLayoutDraft) set({ ringLayoutDraft: null })
       // 校验结果只针对某一张工作表，切换工作表时关闭
       if (get().dup) get().closeDupCheck()
       // 跨表对比保留：切到对比涉及的另一张表时继续显示差异
@@ -2158,6 +2272,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
             formatPainter: null,
             compare: null,
             compareDraft: null,
+            ringLayoutDraft: null,
             filterMenu: null,
             loading: null,
             loadingProgress: null,
@@ -2214,6 +2329,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
             formatPainter: null,
             compare: null,
             compareDraft: null,
+            ringLayoutDraft: null,
             filterMenu: null,
           })
         } catch (err) {
@@ -2399,6 +2515,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         formatPainter: null,
         compare: null,
         compareDraft: null,
+        ringLayoutDraft: null,
         filterMenu: null,
       })
       // 重新打开时后台刷新当前工作表的匹配，避免读取旧结果

@@ -9,6 +9,7 @@ import {
   EyeOff,
   Filter,
   GitCompare,
+  Grid3x3,
   Italic,
   ListChecks,
   Merge,
@@ -50,6 +51,7 @@ export function Toolbar() {
   useEditorStore((state) => state.rev)
   useEditorStore((state) => state.activeSheetId)
   const painter = useEditorStore((state) => state.formatPainter)
+  const ringLayoutDraft = useEditorStore((state) => state.ringLayoutDraft)
   const model = getModel()
   const store = useEditorStore.getState()
   const active = model.selection.active
@@ -225,6 +227,13 @@ export function Toolbar() {
           onClick={() => store.compareSelections()}
         >
           <GitCompare size={16} />
+        </ToolButton>
+        <ToolButton
+          title="环形方阵：先框选 N×N 个数据（如 36 个数字），点击后再框选 N×N 目标区域"
+          active={Boolean(ringLayoutDraft)}
+          onClick={() => store.toggleRingLayout()}
+        >
+          <Grid3x3 size={16} />
         </ToolButton>
         <LinkMenu />
       </div>

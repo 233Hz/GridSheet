@@ -533,6 +533,8 @@ export class EditorInteractions {
             : rangeLabel(range)
         store.insertReference(ref)
       }
+    } else if (drag.kind === 'select' && e.type !== 'pointercancel' && store.ringLayoutDraft) {
+      store.finishRingLayout(getModel().primaryRange)
     }
     this.renderer.requestDraw()
   }
@@ -753,6 +755,7 @@ export class EditorInteractions {
       else if (store.dup) store.closeDupCheck()
       else if (store.importDialog) store.closeImportDialog()
       else if (store.find.open) store.closeFind()
+      else if (store.ringLayoutDraft) store.cancelRingLayout()
       else if (store.formatPainter) store.toggleFormatPainter()
       else if (model.cutRange) {
         model.cutRange = null
