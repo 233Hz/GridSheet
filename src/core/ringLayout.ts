@@ -28,7 +28,7 @@ export function squareSizeForCount(count: number): number | null {
  * 生成 N×N 环形方阵的落位顺序（数组下标即源数据序号）。
  *
  * 与参考图一致：
- * - 最内圈 2×2 从左上角开始顺时针：1 2 / 4 3
+ * - 最内圈 2×2 按行排列：1 2 / 3 4
  * - 其余各圈从顶边中线右侧开始顺时针绕行
  *   （6×6 外圈从第一行第 4 列开始，4×4 中圈从第一行第 3 列开始）
  */
@@ -43,7 +43,7 @@ export function buildRingLayout(size: number): RingPlacement[] {
     if (ringSize === 1) {
       coords.push([0, 0])
     } else if (ringSize === 2) {
-      coords.push([0, 0], [0, 1], [1, 1], [1, 0])
+      coords.push([0, 0], [0, 1], [1, 0], [1, 1])
     } else {
       const half = Math.floor(ringSize / 2)
       for (let c = half; c <= ringSize - 1; c++) coords.push([0, c])
