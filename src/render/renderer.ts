@@ -944,6 +944,59 @@ export class GridRenderer {
     ctx.setLineDash([])
   }
 
+  /** 依次在四个冻结象限内执行绘制，避免滚动区内容（选区 / 校验 / 对比标记）盖到冻结行列上 */
+  private forEachQuadrant(
+    draw: (rowFrozen: boolean, colFrozen: boolean) => void,
+  ): void {
+    const left = HEADER_WIDTH
+    const top = HEADER_HEIGHT
+    const bodyW = Math.max(0, this.width - left)
+    const bodyH = Math.max(0, this.height - top)
+    const fw = Math.min(this.freezeWidth, bodyW)
+    const fh = Math.min(this.freezeHeight, bodyH)
+    const quads: Array<{ rowFrozen: boolean; colFrozen: boolean; clip: Rect }> = [
+      {
+        rowFrozen: false,
+        colFrozen: false,
+        clip: { x: left + fw, y: top + fh, w: bodyW - fw, h: bodyH - fh },
+      },
+      {
+        rowFrozen: true,
+        colFrozen: false,
+        clip: { x: left + fw, y: top, w: bodyW - fw, h: fh },
+      },
+      {
+        rowFrozen: false,
+        colFrozen: true,
+        clip: { x: left, y: top + fh, w: fw, h: bodyH - fh },
+      },
+      {
+        rowFrozen: true,
+        colFrozen: true,
+        clip: { x: left, y: top, w: fw, h: fh },
+      },
+    ]
+    for (const q of quads) {
+      if (q.clip.w <= 0 || q.clip.h <= 0) continue
+      const { ctx } = this
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(q.clip.x, q.clip.y, q.clip.w, q.clip.h)
+      ctx.clip()
+      draw(q.rowFrozen, q.colFrozen)
+      ctx.restore()
+    }
+  }
+
+  private rangeInQuadrant(range: Range, rowFrozen: boolean, colFrozen: boolean): boolean {
+    const fr = this.sheet.freezeRows
+    const fc = this.sheet.freezeCols
+    return (
+      (rowFrozen ? range.r1 < fr : range.r2 >= fr) &&
+      (colFrozen ? range.c1 < fc : range.c2 >= fc)
+    )
+  }
+
   /** 查找匹配单元格集合，按 findCells 引用缓存，滚动重绘时不重复构建 */
   private findLookup(): Set<number> | null {
     if (this.findSetSource !== this.findCells) {
@@ -985,44 +1038,62 @@ export class GridRenderer {
     const { ctx } = this
     const left = HEADER_WIDTH
     const top = HEADER_HEIGHT
-    ctx.save()
-    ctx.beginPath()
-    ctx.rect(left, top, Math.max(0, this.width - left), Math.max(0, this.height - top))
-    ctx.clip()
-
-    if (this.diffCells.length) {
-      ctx.strokeStyle = this.theme.danger
-      ctx.lineWidth = 2
-      let drawn = 0
-      for (const pos of this.diffCells) {
-        if (drawn++ > 4000) break
-        const rect = this.cellRect(pos.r, pos.c)
-        if (rect.x > this.width || rect.y > this.height) continue
-        if (rect.x + rect.w < left || rect.y + rect.h < top) continue
-        ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
+    const fr = this.sheet.freezeRows
+    const fc = this.sheet.freezeCols
+    const inQuad = (r: number, c: number, rowFrozen: boolean, colFrozen: boolean) =>
+      (r < fr) === rowFrozen && (c < fc) === colFrozen
+    this.forEachQuadrant((rowFrozen, colFrozen) => {
+      if (this.diffCells.length) {
+        ctx.strokeStyle = this.theme.danger
+        ctx.lineWidth = 2
+        let drawn = 0
+        for (const pos of this.diffCells) {
+          if (drawn++ > 4000) break
+          if (!inQuad(pos.r, pos.c, rowFrozen, colFrozen)) continue
+          const rect = this.cellRect(pos.r, pos.c)
+          if (rect.x > this.width || rect.y > this.height) continue
+          if (rect.x + rect.w < left || rect.y + rect.h < top) continue
+          ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
+        }
       }
-    }
 
-    if (this.dupUnique && this.dupCells.length) {
-      ctx.strokeStyle = this.theme.dupBorder
-      ctx.lineWidth = 1.5
-      ctx.setLineDash([3, 2])
-      let drawn = 0
-      for (const pos of this.dupCells) {
-        const rect = this.cellRect(pos.r, pos.c)
-        if (rect.x > this.width || rect.y > this.height) continue
-        if (rect.x + rect.w < left || rect.y + rect.h < top) continue
-        if (drawn++ >= 4000) break
-        ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
+      if (this.dupUnique && this.dupCells.length) {
+        ctx.strokeStyle = this.theme.dupBorder
+        ctx.lineWidth = 1.5
+        ctx.setLineDash([3, 2])
+        let drawn = 0
+        for (const pos of this.dupCells) {
+          if (!inQuad(pos.r, pos.c, rowFrozen, colFrozen)) continue
+          const rect = this.cellRect(pos.r, pos.c)
+          if (rect.x > this.width || rect.y > this.height) continue
+          if (rect.x + rect.w < left || rect.y + rect.h < top) continue
+          if (drawn++ >= 4000) break
+          ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
+        }
+        ctx.setLineDash([])
       }
-      ctx.setLineDash([])
-    }
 
-    if (this.formulaRefs.length) {
-      for (const range of this.formulaRefs) {
-        const rect = this.rangeRect(range)
-        if (rect.x + rect.w < left || rect.y + rect.h < top) continue
-        if (rect.x > this.width || rect.y > this.height) continue
+      if (this.formulaRefs.length) {
+        for (const range of this.formulaRefs) {
+          if (!this.rangeInQuadrant(range, rowFrozen, colFrozen)) continue
+          const rect = this.rangeRect(range)
+          if (rect.x + rect.w < left || rect.y + rect.h < top) continue
+          if (rect.x > this.width || rect.y > this.height) continue
+          ctx.fillStyle = this.theme.selectionFill
+          ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+          ctx.strokeStyle = this.theme.selectionBorder
+          ctx.lineWidth = 1.5
+          ctx.setLineDash([4, 3])
+          ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
+          ctx.setLineDash([])
+        }
+      }
+
+      if (
+        this.pointRange &&
+        this.rangeInQuadrant(this.pointRange, rowFrozen, colFrozen)
+      ) {
+        const rect = this.rangeRect(this.pointRange)
         ctx.fillStyle = this.theme.selectionFill
         ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
         ctx.strokeStyle = this.theme.selectionBorder
@@ -1031,19 +1102,7 @@ export class GridRenderer {
         ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
         ctx.setLineDash([])
       }
-    }
-
-    if (this.pointRange) {
-      const rect = this.rangeRect(this.pointRange)
-      ctx.fillStyle = this.theme.selectionFill
-      ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
-      ctx.strokeStyle = this.theme.selectionBorder
-      ctx.lineWidth = 1.5
-      ctx.setLineDash([4, 3])
-      ctx.strokeRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
-      ctx.setLineDash([])
-    }
-    ctx.restore()
+    })
   }
 
   /** 按住 Alt 时，仅把鼠标所在的关联单元格轻微置灰，提示可点击 */
@@ -1057,11 +1116,26 @@ export class GridRenderer {
     const { ctx } = this
     const left = HEADER_WIDTH
     const top = HEADER_HEIGHT
+    const fr = this.sheet.freezeRows
+    const fc = this.sheet.freezeCols
     const rect = this.cellRect(hover.r, hover.c)
     if (rect.y > this.height || rect.y + rect.h < top) return
+    const rowFrozen = hover.r < fr
+    const colFrozen = hover.c < fc
+    const bodyW = Math.max(0, this.width - left)
+    const bodyH = Math.max(0, this.height - top)
+    const fw = Math.min(this.freezeWidth, bodyW)
+    const fh = Math.min(this.freezeHeight, bodyH)
+    const clip = {
+      x: colFrozen ? left : left + fw,
+      y: rowFrozen ? top : top + fh,
+      w: colFrozen ? fw : bodyW - fw,
+      h: rowFrozen ? fh : bodyH - fh,
+    }
+    if (clip.w <= 0 || clip.h <= 0) return
     ctx.save()
     ctx.beginPath()
-    ctx.rect(left, top, Math.max(0, this.width - left), Math.max(0, this.height - top))
+    ctx.rect(clip.x, clip.y, clip.w, clip.h)
     ctx.clip()
     ctx.fillStyle = this.theme.selectionFill
     ctx.fillRect(rect.x + 1, rect.y + 1, Math.max(0, rect.w - 2), Math.max(0, rect.h - 2))
@@ -1075,86 +1149,97 @@ export class GridRenderer {
     if (!sel.ranges.length) return
     const left = HEADER_WIDTH
     const top = HEADER_HEIGHT
+    const fr = sheet.freezeRows
+    const fc = sheet.freezeCols
+    const primaryRange = sel.ranges[0]
+    const primary = this.rangeRect(primaryRange)
+    const active = this.cellRect(sel.active.r, sel.active.c)
+    const cut = this.model.cutRange
+    const cutRect = cut && cut.sheetId === sheet.id ? this.rangeRect(cut.range) : null
+    const fillRect = this.fillPreview ? this.rangeRect(this.fillPreview) : null
 
-    ctx.save()
-    ctx.beginPath()
-    ctx.rect(left, top, this.width - left, this.height - top)
-    ctx.clip()
-
-    for (let i = 0; i < sel.ranges.length; i++) {
-      const range = sel.ranges[i]
-      const raw = this.rangeRect(range)
-      const x = Math.max(left, raw.x)
-      const y = Math.max(top, raw.y)
-      const w = Math.min(raw.x + raw.w, this.width) - x
-      const h = Math.min(raw.y + raw.h, this.height) - y
-      if (w <= 0 || h <= 0) continue
-      ctx.fillStyle = this.theme.selectionFill
-      const single = range.r1 === range.r2 && range.c1 === range.c2
-      if (i === 0 && !single) {
-        // 主选区留出活动单元格（起点）不填充，呈现 Excel 的白色活动单元格
-        const active = this.cellRect(sel.active.r, sel.active.c)
-        const ax = Math.max(x, active.x)
-        const ay = Math.max(y, active.y)
-        const aw = Math.min(x + w, active.x + active.w) - ax
-        const ah = Math.min(y + h, active.y + active.h) - ay
-        if (aw > 0 && ah > 0) {
-          if (ay > y) ctx.fillRect(x, y, w, ay - y)
-          if (ay + ah < y + h) ctx.fillRect(x, ay + ah, w, y + h - (ay + ah))
-          if (ax > x) ctx.fillRect(x, ay, ax - x, ah)
-          if (ax + aw < x + w) ctx.fillRect(ax + aw, ay, x + w - (ax + aw), ah)
-        } else {
+    this.forEachQuadrant((rowFrozen, colFrozen) => {
+      for (let i = 0; i < sel.ranges.length; i++) {
+        const range = sel.ranges[i]
+        if (!this.rangeInQuadrant(range, rowFrozen, colFrozen)) continue
+        const raw = this.rangeRect(range)
+        const x = Math.max(left, raw.x)
+        const y = Math.max(top, raw.y)
+        const w = Math.min(raw.x + raw.w, this.width) - x
+        const h = Math.min(raw.y + raw.h, this.height) - y
+        if (w <= 0 || h <= 0) continue
+        ctx.fillStyle = this.theme.selectionFill
+        const single = range.r1 === range.r2 && range.c1 === range.c2
+        if (i === 0 && !single) {
+          // 主选区留出活动单元格（起点）不填充，呈现 Excel 的白色活动单元格
+          const ax = Math.max(x, active.x)
+          const ay = Math.max(y, active.y)
+          const aw = Math.min(x + w, active.x + active.w) - ax
+          const ah = Math.min(y + h, active.y + active.h) - ay
+          if (aw > 0 && ah > 0) {
+            if (ay > y) ctx.fillRect(x, y, w, ay - y)
+            if (ay + ah < y + h) ctx.fillRect(x, ay + ah, w, y + h - (ay + ah))
+            if (ax > x) ctx.fillRect(x, ay, ax - x, ah)
+            if (ax + aw < x + w) ctx.fillRect(ax + aw, ay, x + w - (ax + aw), ah)
+          } else {
+            ctx.fillRect(x, y, w, h)
+          }
+        } else if (!single) {
           ctx.fillRect(x, y, w, h)
         }
-      } else if (!single) {
-        ctx.fillRect(x, y, w, h)
       }
-    }
 
-    if (this.fillPreview) {
-      const rect = this.rangeRect(this.fillPreview)
-      ctx.strokeStyle = this.theme.selectionBorder
-      ctx.lineWidth = 1.5
-      ctx.setLineDash([5, 3])
-      ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, rect.w, rect.h)
-      ctx.setLineDash([])
-    }
-
-    const primary = this.rangeRect(sel.ranges[0])
-    ctx.strokeStyle = this.theme.selectionBorder
-    ctx.lineWidth = 2
-    ctx.strokeRect(primary.x + 1, primary.y + 1, Math.max(0, primary.w - 2), Math.max(0, primary.h - 2))
-
-    const active = this.cellRect(sel.active.r, sel.active.c)
-    ctx.strokeStyle = this.theme.activeBorder
-    ctx.lineWidth = 2
-    ctx.strokeRect(active.x + 1, active.y + 1, Math.max(0, active.w - 2), Math.max(0, active.h - 2))
-
-    if (!this.editingCell) {
-      const hx = primary.x + primary.w
-      const hy = primary.y + primary.h
-      if (hx >= left && hy >= top && hx <= this.width && hy <= this.height) {
-        const size = 6
-        ctx.fillStyle = this.theme.handle
-        ctx.fillRect(hx - size / 2, hy - size / 2, size, size)
-        ctx.strokeStyle = this.theme.handleBorder
-        ctx.lineWidth = 1
-        ctx.strokeRect(hx - size / 2, hy - size / 2, size, size)
+      if (fillRect && this.fillPreview && this.rangeInQuadrant(this.fillPreview, rowFrozen, colFrozen)) {
+        ctx.strokeStyle = this.theme.selectionBorder
+        ctx.lineWidth = 1.5
+        ctx.setLineDash([5, 3])
+        ctx.strokeRect(fillRect.x + 0.5, fillRect.y + 0.5, fillRect.w, fillRect.h)
+        ctx.setLineDash([])
       }
-    }
 
-    // 剪切区域虚线
-    const cut = this.model.cutRange
-    if (cut && cut.sheetId === sheet.id) {
-      const rect = this.rangeRect(cut.range)
-      ctx.strokeStyle = this.theme.danger
-      ctx.lineWidth = 1.5
-      ctx.setLineDash([4, 3])
-      ctx.strokeRect(rect.x + 1.5, rect.y + 1.5, Math.max(0, rect.w - 3), Math.max(0, rect.h - 3))
-      ctx.setLineDash([])
-    }
+      if (this.rangeInQuadrant(primaryRange, rowFrozen, colFrozen)) {
+        ctx.strokeStyle = this.theme.selectionBorder
+        ctx.lineWidth = 2
+        ctx.strokeRect(primary.x + 1, primary.y + 1, Math.max(0, primary.w - 2), Math.max(0, primary.h - 2))
+      }
 
-    ctx.restore()
+      if ((sel.active.r < fr) === rowFrozen && (sel.active.c < fc) === colFrozen) {
+        ctx.strokeStyle = this.theme.activeBorder
+        ctx.lineWidth = 2
+        ctx.strokeRect(active.x + 1, active.y + 1, Math.max(0, active.w - 2), Math.max(0, active.h - 2))
+      }
+
+      if (
+        !this.editingCell &&
+        (primaryRange.r2 < fr) === rowFrozen &&
+        (primaryRange.c2 < fc) === colFrozen
+      ) {
+        const hx = primary.x + primary.w
+        const hy = primary.y + primary.h
+        if (hx >= left && hy >= top && hx <= this.width && hy <= this.height) {
+          const size = 6
+          ctx.fillStyle = this.theme.handle
+          ctx.fillRect(hx - size / 2, hy - size / 2, size, size)
+          ctx.strokeStyle = this.theme.handleBorder
+          ctx.lineWidth = 1
+          ctx.strokeRect(hx - size / 2, hy - size / 2, size, size)
+        }
+      }
+
+      // 剪切区域虚线
+      if (cutRect && cut && this.rangeInQuadrant(cut.range, rowFrozen, colFrozen)) {
+        ctx.strokeStyle = this.theme.danger
+        ctx.lineWidth = 1.5
+        ctx.setLineDash([4, 3])
+        ctx.strokeRect(
+          cutRect.x + 1.5,
+          cutRect.y + 1.5,
+          Math.max(0, cutRect.w - 3),
+          Math.max(0, cutRect.h - 3),
+        )
+        ctx.setLineDash([])
+      }
+    })
   }
 
   private drawHeaders(): void {
