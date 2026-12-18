@@ -14,7 +14,28 @@ export function CellEditor() {
   const rev = useEditorStore((state) => state.rev)
   const ref = useRef<HTMLTextAreaElement>(null)
   const [caret, setCaret] = useState<number | null>(null)
+  const [, setViewportTick] = useState(0)
   const renderer = getRenderer()
+
+  // 软键盘弹出 / 窗口缩放时重新保证编辑中的单元格可见，避免输入框被键盘或视口裁掉
+  useEffect(() => {
+    if (!edit || edit.source !== 'cell') return
+    const bump = () => {
+      requestAnimationFrame(() => {
+        const current = getRenderer()
+        if (!current) return
+        current.ensureVisible(edit.r, edit.c)
+        setViewportTick((value) => value + 1)
+      })
+    }
+    window.addEventListener('resize', bump)
+    const viewport = window.visualViewport
+    viewport?.addEventListener('resize', bump)
+    return () => {
+      window.removeEventListener('resize', bump)
+      viewport?.removeEventListener('resize', bump)
+    }
+  }, [edit?.r, edit?.c, edit?.source])
 
   useEffect(() => {
     if (!edit || edit.source !== 'cell') return
@@ -74,9 +95,15 @@ export function CellEditor() {
   const align = style.hAlign ?? defaultHAlign(cell, isNumeric)
   const rect = renderer.cellRect(edit.r, edit.c)
   const zoom = renderer.zoom
-  const fontSize = (style.fontSize ?? 13) * zoom
+  const coarse = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
+  // iOS 聚焦小于 16px 的输入框会自动放大页面；触屏下编辑框字号至少 16px 以避免页面跳动
+  const baseFontSize = (style.fontSize ?? 13) * zoom
+  const fontSize = coarse ? Math.max(baseFontSize, 16) : baseFontSize
   const lines = Math.max(1, edit.value.split('\n').length)
-  const width = Math.max(rect.w, 160)
+  const width = Math.min(
+    Math.max(rect.w, coarse ? 200 : 160),
+    Math.max(120, renderer.width - 2),
+  )
   const height = Math.max(rect.h, Math.min(240, lines * (fontSize * 1.35) + 12))
   const left = Math.max(0, Math.min(rect.x, renderer.width - width - 2))
   const top = Math.max(0, Math.min(rect.y, renderer.height - Math.min(height, 240) - 2))

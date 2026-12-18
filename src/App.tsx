@@ -22,6 +22,31 @@ export default function App() {
   const loadingCancelable = useEditorStore((state) => state.loadingCancelable)
   const cancelLoading = useEditorStore((state) => state.cancelLoading)
 
+  // 移动端软键盘弹出时，同步可见视口高度到 --app-height，避免布局被键盘遮住
+  useEffect(() => {
+    const viewport = window.visualViewport
+    let raf = 0
+    const sync = () => {
+      if (raf) return
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        const height = viewport?.height ?? window.innerHeight
+        document.documentElement.style.setProperty('--app-height', `${Math.round(height)}px`)
+      })
+    }
+    sync()
+    window.addEventListener('resize', sync)
+    viewport?.addEventListener('resize', sync)
+    viewport?.addEventListener('scroll', sync)
+    return () => {
+      if (raf) cancelAnimationFrame(raf)
+      window.removeEventListener('resize', sync)
+      viewport?.removeEventListener('resize', sync)
+      viewport?.removeEventListener('scroll', sync)
+      document.documentElement.style.removeProperty('--app-height')
+    }
+  }, [])
+
   useEffect(() => {
     const closeMenu = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null

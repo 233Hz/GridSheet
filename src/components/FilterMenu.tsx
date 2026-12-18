@@ -13,6 +13,8 @@ export function FilterMenu() {
 
   useEffect(() => {
     if (!menu) return
+    // 触屏上不自动聚焦搜索框，避免一打开筛选就弹出软键盘
+    if (window.matchMedia?.('(pointer: coarse)').matches) return
     const timer = setTimeout(() => searchRef.current?.focus(), 40)
     return () => clearTimeout(timer)
   }, [menu?.col])
@@ -47,13 +49,13 @@ export function FilterMenu() {
     store.setFilterAll()
   }
 
-  const width = 300
-  const height = 460
+  const width = Math.max(240, Math.min(300, window.innerWidth - 16))
+  const height = Math.min(460, window.innerHeight - 16)
   const left = Math.max(8, Math.min(menu.x, window.innerWidth - width - 8))
   const top = Math.max(8, Math.min(menu.y + 8, window.innerHeight - height - 8))
 
   return createPortal(
-    <div className="filter-menu" style={{ left, top, width }} role="dialog" aria-label="筛选">
+    <div className="filter-menu" style={{ left, top, width, maxHeight: height }} role="dialog" aria-label="筛选">
       <div className="filter-menu-head">
         <span className="filter-menu-title">
           <Filter size={13} />

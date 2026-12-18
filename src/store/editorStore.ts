@@ -191,6 +191,8 @@ export interface EditorState {
   jumpTo: (label: string) => void
   moveActive: (dr: number, dc: number, extend?: boolean) => void
   setZoom: (zoom: number) => void
+  /** 以画布内坐标 (x, y) 为锚点缩放（触屏双指捏合） */
+  zoomAt: (zoom: number, x: number, y: number) => void
   toggleTheme: () => void
 
   // 编辑
@@ -1009,6 +1011,12 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     setZoom: (zoom) => {
       const next = clamp(Math.round(zoom * 100) / 100, 0.5, 2)
       rendererRef?.setZoom(next)
+      set({ zoom: next })
+    },
+
+    zoomAt: (zoom, x, y) => {
+      const next = clamp(Math.round(zoom * 100) / 100, 0.5, 2)
+      rendererRef?.zoomAt(next, x, y)
       set({ zoom: next })
     },
 

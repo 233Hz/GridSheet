@@ -54,7 +54,18 @@ export interface SheetLink {
 
 export type HAlign = 'left' | 'center' | 'right'
 export type VAlign = 'top' | 'middle' | 'bottom'
-export type BorderStyle = 'none' | 'thin' | 'medium' | 'thick' | 'dashed' | 'dotted'
+export type BorderStyle =
+  | 'none'
+  | 'hair'
+  | 'thin'
+  | 'medium'
+  | 'thick'
+  | 'double'
+  | 'dashed'
+  | 'dotted'
+  | 'dashDot'
+  | 'dashDotDot'
+  | 'mediumDashed'
 
 export interface BorderSide {
   style: BorderStyle

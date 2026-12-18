@@ -105,6 +105,18 @@ function applyTint(hex: string, tint: number): string {
   return out.map((c) => c.toString(16).padStart(2, '0')).join('').toUpperCase()
 }
 
+/** 旧式 64 色调色板（indexedColors 默认值），xlsx 常以 indexed 引用边框 / 字体 / 填充颜色 */
+const INDEXED_COLORS = [
+  '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
+  '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
+  '800000', '008000', '000080', '808000', '800080', '008080', 'C0C0C0', '808080',
+  '9999FF', '993366', 'FFFFCC', 'CCFFFF', '660066', 'FF8080', '0066CC', 'CCCCFF',
+  '000080', 'FF00FF', 'FFFF00', '00FFFF', '800080', '800000', '008080', '0000FF',
+  '00CCFF', 'CCFFFF', 'CCFFCC', 'FFFF99', '99CCFF', 'FF99CC', 'CC99FF', 'FFCC99',
+  '3366FF', '33CCCC', '99CC00', 'FFCC00', 'FF9900', 'FF6600', '666699', '969696',
+  '003366', '339966', '003300', '333300', '993300', '993366', '333399', '333333',
+]
+
 function parseColor(tag: string | undefined): string | undefined {
   if (!tag) return undefined
   const rgb = attr(tag, 'rgb')
@@ -115,6 +127,10 @@ function parseColor(tag: string | undefined): string | undefined {
   const theme = numAttr(tag, 'theme')
   if (theme !== null && THEME_COLORS[theme]) {
     return '#' + applyTint(THEME_COLORS[theme], numAttr(tag, 'tint') ?? 0)
+  }
+  const indexed = numAttr(tag, 'indexed')
+  if (indexed !== null && indexed >= 0 && indexed < INDEXED_COLORS.length) {
+    return '#' + INDEXED_COLORS[indexed]
   }
   return undefined
 }
@@ -162,13 +178,31 @@ function parseFill(xml: string): string | undefined {
 }
 
 function mapBorderStyle(style: string): BorderStyle {
-  if (style === 'medium' || style === 'mediumDashed' || style === 'mediumDashDot' || style === 'mediumDashDotDot' || style === 'slantDashDot') {
-    return 'medium'
+  switch (style) {
+    case 'hair':
+      return 'hair'
+    case 'medium':
+      return 'medium'
+    case 'thick':
+      return 'thick'
+    case 'double':
+      return 'double'
+    case 'dashed':
+      return 'dashed'
+    case 'dotted':
+      return 'dotted'
+    case 'mediumDashed':
+    case 'mediumDashDot':
+    case 'mediumDashDotDot':
+      return 'mediumDashed'
+    case 'dashDot':
+    case 'slantDashDot':
+      return 'dashDot'
+    case 'dashDotDot':
+      return 'dashDotDot'
+    default:
+      return 'thin'
   }
-  if (style === 'thick' || style === 'double') return 'thick'
-  if (style === 'dashed') return 'dashed'
-  if (style === 'dotted' || style === 'hair') return 'dotted'
-  return 'thin'
 }
 
 function parseBorders(xml: string): Borders | undefined {

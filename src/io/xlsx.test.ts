@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { unzipSync } from 'fflate'
+import { strToU8, unzipSync, zipSync } from 'fflate'
 import * as XLSX from 'xlsx'
 import { Workbook } from '../core/workbook'
 import { EditorModel } from '../core/model'
@@ -229,5 +229,80 @@ describe('xlsx 导出 / 导入', () => {
     const again = importXlsx(exported)
     expect(again.sheets[0].rowAxis.isHidden(0)).toBe(true)
     expect(again.sheets[0].colAxis.isHidden(0)).toBe(true)
+  })
+
+  it('解析边框线型与 indexed / theme 颜色', () => {
+    const xml = (text: string) => strToU8(text)
+    const bytes = zipSync({
+      '[Content_Types].xml': xml(
+        '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+      ),
+      '_rels/.rels': xml(
+        '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+      ),
+      'xl/workbook.xml': xml(
+        '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="边框" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      ),
+      'xl/_rels/workbook.xml.rels': xml(
+        '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+      ),
+      'xl/styles.xml': xml(`<?xml version="1.0"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<borders count="3">
+<border><left/><right/><top/><bottom/><diagonal/></border>
+<border><left style="hair"><color indexed="64"/></left><right style="mediumDashed"><color indexed="22"/></right><top style="dashDot"><color rgb="FF336699"/></top><bottom style="double"><color theme="1"/></bottom><diagonal/></border>
+<border><left style="medium"><color indexed="22"/></left><right style="dotted"><color indexed="8"/></right><top style="thick"><color rgb="FF123456"/></top><bottom style="dashed"><color theme="4" tint="0.5"/></bottom><diagonal/></border>
+</borders>
+<cellXfs count="3">
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0"/>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="2" xfId="0"/>
+</cellXfs>
+</styleSheet>`),
+      'xl/worksheets/sheet1.xml': xml(
+        '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"><v>1</v></c><c r="B1" s="2"><v>2</v></c></row></sheetData></worksheet>',
+      ),
+    })
+
+    const extra = readXlsxExtras(bytes).get('边框')
+    expect(extra).toBeTruthy()
+    const bordersAt = (r: number, c: number) => {
+      const id = extra!.styleIds.get(key(r, c))
+      return id === undefined ? undefined : extra!.palette[id].borders
+    }
+    expect(bordersAt(0, 0)).toEqual({
+      left: { style: 'hair', color: '#000000' },
+      right: { style: 'mediumDashed', color: '#C0C0C0' },
+      top: { style: 'dashDot', color: '#336699' },
+      bottom: { style: 'double', color: '#000000' },
+    })
+    expect(bordersAt(0, 1)).toEqual({
+      left: { style: 'medium', color: '#C0C0C0' },
+      right: { style: 'dotted', color: '#000000' },
+      top: { style: 'thick', color: '#123456' },
+      bottom: { style: 'dashed', color: '#A2B9E2' },
+    })
+  })
+
+  it('扩展边框线型导出再导入保持', () => {
+    const workbook = new Workbook(false)
+    const sheet = workbook.addSheet('边框')
+    const style = workbook.styles.intern({
+      borders: {
+        top: { style: 'hair', color: '#000000' },
+        right: { style: 'mediumDashed', color: '#C0C0C0' },
+        bottom: { style: 'dashDot', color: '#336699' },
+        left: { style: 'double', color: '#123456' },
+      },
+    })
+    sheet.setRaw(0, 0, { v: 1, s: style })
+    const imported = importXlsx(exportXlsx(new EditorModel(workbook)))
+    const borders = imported.styles.get(imported.sheets[0].get(0, 0)?.s).borders
+    expect(borders).toEqual({
+      top: { style: 'hair', color: '#000000' },
+      right: { style: 'mediumDashed', color: '#C0C0C0' },
+      bottom: { style: 'dashDot', color: '#336699' },
+      left: { style: 'double', color: '#123456' },
+    })
   })
 })

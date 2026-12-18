@@ -133,7 +133,7 @@ export function HeaderBar() {
           }}
         >
           <Bug size={15} />
-          导出日志
+          <span className="ghost-btn-label">导出日志</span>
         </button>
         <button
           type="button"

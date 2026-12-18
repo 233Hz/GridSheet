@@ -1,4 +1,4 @@
-import type { Cell, CellStyle, Pos, Range } from '../core/types'
+import type { BorderSide, BorderStyle, Borders, Cell, CellStyle, Pos, Range } from '../core/types'
 import {
   HEADER_HEIGHT,
   HEADER_WIDTH,
@@ -56,6 +56,36 @@ const SCROLL_TAIL_RATIO = 0.5
 const MIN_SCROLL_VIEWPORTS = 2
 /** 滚动条滑块最小长度 */
 const MIN_SCROLLBAR_THUMB = 28
+
+/** 边框样式 → 线宽（CSS px）与虚线间隔，对应 Excel 的线型 */
+const BORDER_STROKES: Record<BorderStyle, { width: number; dash: number[] }> = {
+  none: { width: 0, dash: [] },
+  hair: { width: 1, dash: [] },
+  thin: { width: 1, dash: [] },
+  medium: { width: 2, dash: [] },
+  thick: { width: 3, dash: [] },
+  double: { width: 1, dash: [] },
+  dashed: { width: 1, dash: [5, 3] },
+  dotted: { width: 1, dash: [1, 2] },
+  dashDot: { width: 1, dash: [5, 3, 1, 3] },
+  dashDotDot: { width: 1, dash: [5, 3, 1, 3, 1, 3] },
+  mediumDashed: { width: 2, dash: [5, 3] },
+}
+
+/** 相邻单元格共享同一条边时的优先级：线越粗越优先，实线优先于同宽虚线 */
+const BORDER_RANK: Record<BorderStyle, number> = {
+  none: 0,
+  hair: 1,
+  dotted: 2,
+  dashDotDot: 2,
+  dashDot: 3,
+  dashed: 3,
+  thin: 4,
+  mediumDashed: 5,
+  medium: 5,
+  thick: 6,
+  double: 7,
+}
 
 /**
  * Canvas 2D 表格渲染器。
@@ -151,7 +181,14 @@ export class GridRenderer {
     this.canvas.style.width = this.width + 'px'
     this.canvas.style.height = this.height + 'px'
     this.clampScroll()
-    this.requestDraw()
+    // ResizeObserver 回调在 rAF 之后、浏览器绘制之前执行；重设 canvas 尺寸会清空画布
+    // （alpha:false 下呈黑色）。若只调用 requestDraw，重绘要等到下一帧，中间这一帧
+    // 就会黑屏，连续拖动窗口大小时每帧都会被打回黑色，因此这里同步重绘。
+    if (this.raf) {
+      cancelAnimationFrame(this.raf)
+      this.raf = 0
+    }
+    this.draw()
   }
 
   requestDraw(): void {
@@ -398,13 +435,13 @@ export class GridRenderer {
     return null
   }
 
-  fillHandleAt(x: number, y: number): boolean {
+  fillHandleAt(x: number, y: number, radius = 6): boolean {
     const sel = this.model.selection
     if (!sel.ranges.length) return false
     const rect = this.rangeRect(sel.ranges[0])
     const hx = rect.x + rect.w
     const hy = rect.y + rect.h
-    return Math.abs(x - hx) <= 6 && Math.abs(y - hy) <= 6
+    return Math.abs(x - hx) <= radius && Math.abs(y - hy) <= radius
   }
 
   // ------------------------------------------------------------------ 滚动
@@ -499,6 +536,23 @@ export class GridRenderer {
       this.scrollX *= ratio
       this.scrollY *= ratio
     }
+    this.clampScroll()
+    this.textWidthCache.clear()
+    this.wrapCache.clear()
+    this.requestDraw()
+  }
+
+  /** 以画布内坐标 (cx, cy) 为锚点缩放（双指捏合），让锚点下的内容保持不动 */
+  zoomAt(zoom: number, cx: number, cy: number): void {
+    const next = clamp(Math.round(zoom * 100) / 100, 0.5, 2)
+    if (next === this.zoom) return
+    const prev = this.zoom
+    const ratio = next / prev
+    const ax = Math.max(0, cx - HEADER_WIDTH - this.freezeWidth)
+    const ay = Math.max(0, cy - HEADER_HEIGHT - this.freezeHeight)
+    this.scrollX = ratio * this.scrollX + (ratio - 1) * ax
+    this.scrollY = ratio * this.scrollY + (ratio - 1) * ay
+    this.zoom = next
     this.clampScroll()
     this.textWidthCache.clear()
     this.wrapCache.clear()
@@ -733,21 +787,8 @@ export class GridRenderer {
       }
     }
 
-    // 4. 自定义边框
-    for (const row of rows) {
-      for (const col of cols) {
-        const merge = sheet.getMergeAt(row.r, col.c)
-        if (merge && (merge.r1 !== row.r || merge.c1 !== col.c)) continue
-        const rect = merge
-          ? this.mergeRect(merge)
-          : { x: col.x, y: row.y, w: col.w, h: row.h }
-        const cell = merge ? sheet.get(merge.r1, merge.c1) : sheet.get(row.r, col.c)
-        if (!cell) continue
-        const style = styles.get(cell.s)
-        if (!style.borders) continue
-        this.drawCellBorders(rect, style)
-      }
-    }
+    // 4. 自定义边框（按共享边界只画一次，较粗线型优先）
+    this.drawCellBorders(rows, cols)
 
     ctx.restore()
   }
@@ -905,43 +946,165 @@ export class GridRenderer {
     return { x, y: rect.y, w, h: rect.h }
   }
 
-  private drawCellBorders(rect: Rect, style: CellStyle): void {
-    const borders = style.borders
-    if (!borders) return
+  /** 单元格在指定边上的实际边框；合并单元格只在合并区外沿生效 */
+  private borderAt(r: number, c: number, side: keyof Borders): BorderSide | null {
+    if (r < 0 || c < 0 || r >= MAX_ROWS || c >= MAX_COLS) return null
+    const sheet = this.sheet
+    const merge = sheet.getMergeAt(r, c)
+    if (merge) {
+      if (side === 'top' && r !== merge.r1) return null
+      if (side === 'bottom' && r !== merge.r2) return null
+      if (side === 'left' && c !== merge.c1) return null
+      if (side === 'right' && c !== merge.c2) return null
+    }
+    const cell = merge ? sheet.get(merge.r1, merge.c1) : sheet.get(r, c)
+    if (!cell || cell.s === undefined) return null
+    const border = this.model.workbook.styles.get(cell.s).borders?.[side]
+    if (!border || border.style === 'none') return null
+    return border
+  }
+
+  /** 共享边两侧都有边框时取更重的一条，保证同一位置不会叠画两条线 */
+  private winningBorder(a: BorderSide | null, b: BorderSide | null): BorderSide | null {
+    if (!a) return b
+    if (!b) return a
+    return BORDER_RANK[a.style] >= BORDER_RANK[b.style] ? a : b
+  }
+
+  /**
+   * 自定义边框：按单元格共享边界绘制，每条边只画一次。
+   * 线条以边界居中并吸附到设备像素，避免相邻两格各自画一遍导致线宽翻倍、发虚。
+   */
+  private drawCellBorders(rows: VisibleRow[], cols: VisibleCol[]): void {
+    if (!rows.length || !cols.length) return
     const { ctx } = this
-    const drawSide = (side: 'top' | 'right' | 'bottom' | 'left') => {
-      const b = borders[side]
-      if (!b || b.style === 'none') return
-      ctx.strokeStyle = b.color || this.theme.border
-      ctx.lineWidth = b.style === 'thick' ? 3 : b.style === 'medium' ? 2 : 1
-      ctx.setLineDash(b.style === 'dashed' ? [5, 3] : b.style === 'dotted' ? [1, 2] : [])
-      const inset = ctx.lineWidth / 2
+    const dpr = this.dpr
+
+    const snap = (pos: number, devWidth: number): number => {
+      const dev = pos * dpr
+      const center = devWidth % 2 === 1 ? Math.floor(dev) + 0.5 : Math.round(dev)
+      return center / dpr
+    }
+
+    const strokeRun = (
+      axis: 'h' | 'v',
+      from: number,
+      to: number,
+      boundary: number,
+      border: BorderSide,
+    ): void => {
+      const stroke = BORDER_STROKES[border.style]
+      if (!stroke.width) return
+      ctx.strokeStyle = border.color || this.theme.border
+      if (border.style === 'double') {
+        const devWidth = Math.max(1, Math.round(dpr))
+        ctx.lineWidth = devWidth / dpr
+        ctx.setLineDash([])
+        for (const offset of [-1, 1]) {
+          const p = snap(boundary + offset, devWidth)
+          ctx.beginPath()
+          if (axis === 'h') {
+            ctx.moveTo(from, p)
+            ctx.lineTo(to, p)
+          } else {
+            ctx.moveTo(p, from)
+            ctx.lineTo(p, to)
+          }
+          ctx.stroke()
+        }
+        return
+      }
+      const devWidth = Math.max(1, Math.round(stroke.width * dpr))
+      ctx.lineWidth = devWidth / dpr
+      ctx.setLineDash(stroke.dash)
+      const p = snap(boundary, devWidth)
       ctx.beginPath()
-      switch (side) {
-        case 'top':
-          ctx.moveTo(rect.x, rect.y + inset)
-          ctx.lineTo(rect.x + rect.w, rect.y + inset)
-          break
-        case 'bottom':
-          ctx.moveTo(rect.x, rect.y + rect.h - inset)
-          ctx.lineTo(rect.x + rect.w, rect.y + rect.h - inset)
-          break
-        case 'left':
-          ctx.moveTo(rect.x + inset, rect.y)
-          ctx.lineTo(rect.x + inset, rect.y + rect.h)
-          break
-        case 'right':
-          ctx.moveTo(rect.x + rect.w - inset, rect.y)
-          ctx.lineTo(rect.x + rect.w - inset, rect.y + rect.h)
-          break
+      if (axis === 'h') {
+        ctx.moveTo(from, p)
+        ctx.lineTo(to, p)
+      } else {
+        ctx.moveTo(p, from)
+        ctx.lineTo(p, to)
       }
       ctx.stroke()
     }
-    drawSide('top')
-    drawSide('right')
-    drawSide('bottom')
-    drawSide('left')
-    ctx.setLineDash([])
+
+    ctx.save()
+    ctx.lineCap = 'butt'
+
+    // 横向边界：每个可见行的上沿 + 最后可见行的下沿
+    const horizontal = (rAbove: number, rBelow: number, y: number): void => {
+      let run: BorderSide | null = null
+      let runKey = ''
+      let start = 0
+      let end = 0
+      const flush = (): void => {
+        if (run) strokeRun('h', start, end, y, run)
+        run = null
+      }
+      for (const col of cols) {
+        const win = this.winningBorder(
+          this.borderAt(rAbove, col.c, 'bottom'),
+          this.borderAt(rBelow, col.c, 'top'),
+        )
+        const key = win ? `${win.style}|${win.color}` : ''
+        if (win && run && key === runKey && Math.abs(col.x - end) < 0.01) {
+          end = col.x + col.w
+        } else {
+          flush()
+          if (win) {
+            run = win
+            runKey = key
+            start = col.x
+            end = col.x + col.w
+          }
+        }
+      }
+      flush()
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]
+      horizontal(row.r - 1, row.r, row.y)
+      if (i === rows.length - 1) horizontal(row.r, row.r + 1, row.y + row.h)
+    }
+
+    // 纵向边界：每个可见列的左沿 + 最后可见列的右沿
+    const vertical = (cLeft: number, cRight: number, x: number): void => {
+      let run: BorderSide | null = null
+      let runKey = ''
+      let start = 0
+      let end = 0
+      const flush = (): void => {
+        if (run) strokeRun('v', start, end, x, run)
+        run = null
+      }
+      for (const row of rows) {
+        const win = this.winningBorder(
+          this.borderAt(row.r, cLeft, 'right'),
+          this.borderAt(row.r, cRight, 'left'),
+        )
+        const key = win ? `${win.style}|${win.color}` : ''
+        if (win && run && key === runKey && Math.abs(row.y - end) < 0.01) {
+          end = row.y + row.h
+        } else {
+          flush()
+          if (win) {
+            run = win
+            runKey = key
+            start = row.y
+            end = row.y + row.h
+          }
+        }
+      }
+      flush()
+    }
+    for (let i = 0; i < cols.length; i++) {
+      const col = cols[i]
+      vertical(col.c - 1, col.c, col.x)
+      if (i === cols.length - 1) vertical(col.c, col.c + 1, col.x + col.w)
+    }
+
+    ctx.restore()
   }
 
   /** 依次在四个冻结象限内执行绘制，避免滚动区内容（选区 / 校验 / 对比标记）盖到冻结行列上 */

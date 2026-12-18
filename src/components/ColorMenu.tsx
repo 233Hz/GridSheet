@@ -85,8 +85,9 @@ export function ColorMenu({ kind, color, onPick }: ColorMenuProps) {
     }
     const rect = buttonRef.current?.getBoundingClientRect()
     if (rect) {
-      const width = 236
-      const height = 300
+      const coarse = window.matchMedia?.('(pointer: coarse)').matches
+      const width = Math.min(coarse ? 300 : 236, window.innerWidth - 16)
+      const height = coarse ? 360 : 300
       let left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
       let top = rect.bottom + 6
       if (top + height > window.innerHeight) top = Math.max(8, rect.top - height - 6)
@@ -145,7 +146,14 @@ export function ColorMenu({ kind, color, onPick }: ColorMenuProps) {
             <div
               ref={panelRef}
               className="color-panel"
-              style={{ left: position.left, top: position.top }}
+              style={{
+                left: position.left,
+                top: position.top,
+                width: Math.min(
+                  window.matchMedia?.('(pointer: coarse)').matches ? 300 : 236,
+                  window.innerWidth - 16,
+                ),
+              }}
             >
               <div className="color-panel-title">{kind === 'text' ? '文字颜色' : '填充颜色'}</div>
               <div className="color-panel-actions">

@@ -101,13 +101,15 @@ export function FormulaSuggest({ items, active, anchor, onPick, onHover }: Formu
   const element = anchor.current
   if (!element) return null
   const rect = element.getBoundingClientRect()
-  const width = Math.min(460, Math.max(300, rect.width))
-  const height = Math.min(420, items.length * 34 + 96)
+  const vw = window.innerWidth
+  const vh = window.visualViewport?.height ?? window.innerHeight
+  const width = Math.min(460, Math.max(260, rect.width), Math.max(200, vw - 16))
+  const height = Math.min(420, items.length * 34 + 96, Math.max(160, vh - 16))
   let top = rect.bottom + 4
-  if (top + height > window.innerHeight - 8) {
+  if (top + height > vh - 8) {
     top = Math.max(8, rect.top - height - 4)
   }
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+  const left = Math.max(8, Math.min(rect.left, vw - width - 8))
   const current = items[active] ?? items[0]
 
   return createPortal(

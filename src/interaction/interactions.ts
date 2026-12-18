@@ -5,6 +5,20 @@ import type { Pos, Range } from '../core/types'
 
 type DragState =
   | { kind: 'select'; pointerId: number }
+  | {
+      kind: 'pan'
+      pointerId: number
+      lastX: number
+      lastY: number
+      startX: number
+      startY: number
+      moved: boolean
+      longPress: boolean
+      velocityX: number
+      velocityY: number
+      lastT: number
+      cell: Pos
+    }
   | { kind: 'fill'; pointerId: number; source: Range; preview: Range | null }
   | { kind: 'paint'; pointerId: number; anchor: Pos }
   | { kind: 'formulaPoint'; pointerId: number; anchor: Pos }
@@ -35,6 +49,16 @@ type DragState =
 
 /** 多选整行 / 整列后拖动尺寸时，最多同时调整的数量（避免 Ctrl+A 后误改上万行） */
 const MULTI_RESIZE_LIMIT = 5000
+/** 触摸移动超过该距离才算拖动，避免轻点时的抖动触发滚动 */
+const TOUCH_SLOP = 8
+/** 长按弹出菜单的时长 */
+const LONG_PRESS_MS = 450
+/** 双击进入编辑的最大间隔 */
+const DOUBLE_TAP_MS = 320
+/** 触摸命中填充柄的半径（比鼠标宽，方便手指操作） */
+const TOUCH_FILL_RADIUS = 16
+/** 惯性滚动每帧（16.7ms）的速度衰减 */
+const MOMENTUM_FRICTION = 0.94
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -56,6 +80,16 @@ export class EditorInteractions {
   private pointer: { x: number; y: number } | null = null
   private autoScrollRaf = 0
   private autoScrollLast = 0
+  /** 当前按下的触摸点（用于双指捏合） */
+  private touchPoints = new Map<number, { x: number; y: number }>()
+  private pinch: { startDist: number; startZoom: number } | null = null
+  private longPressTimer = 0
+  private lastTap: { t: number; r: number; c: number } | null = null
+  private momentumRaf = 0
+  private momentumVX = 0
+  private momentumVY = 0
+  /** 触屏手势结束后短暂屏蔽 click，避免长按弹出的菜单被抬手时的幽灵点击误触 */
+  private suppressClickUntil = 0
 
   constructor(canvas: HTMLCanvasElement, renderer: GridRenderer) {
     this.canvas = canvas
@@ -104,7 +138,11 @@ export class EditorInteractions {
     const onBlur = () => {
       this.drag = null
       this.pointer = null
+      this.pinch = null
+      this.touchPoints.clear()
+      this.clearLongPress()
       this.stopAutoScroll()
+      this.stopMomentum()
       if (this.renderer.altDown) {
         this.renderer.altDown = false
         this.renderer.requestDraw()
@@ -115,6 +153,12 @@ export class EditorInteractions {
       if (!this.renderer.hoverCell) return
       this.renderer.hoverCell = null
       if (this.renderer.altDown) this.renderer.requestDraw()
+    }
+    const onClickCapture = (e: MouseEvent) => {
+      if (performance.now() < this.suppressClickUntil) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
     }
 
     this.canvas.addEventListener('pointerdown', onPointerDown)
@@ -131,6 +175,7 @@ export class EditorInteractions {
     window.addEventListener('copy', onCopy)
     window.addEventListener('cut', onCut)
     window.addEventListener('paste', onPaste)
+    window.addEventListener('click', onClickCapture, true)
 
     this.detachFns = [
       () => this.canvas.removeEventListener('pointerdown', onPointerDown),
@@ -147,6 +192,7 @@ export class EditorInteractions {
       () => window.removeEventListener('copy', onCopy),
       () => window.removeEventListener('cut', onCut),
       () => window.removeEventListener('paste', onPaste),
+      () => window.removeEventListener('click', onClickCapture, true),
     ]
     return () => this.detach()
   }
@@ -156,7 +202,12 @@ export class EditorInteractions {
     this.detachFns = []
     this.drag = null
     this.pointer = null
+    this.pinch = null
+    this.touchPoints.clear()
+    this.lastTap = null
+    this.clearLongPress()
     this.stopAutoScroll()
+    this.stopMomentum()
   }
 
   private local(e: MouseEvent | PointerEvent): { x: number; y: number } {
@@ -169,6 +220,15 @@ export class EditorInteractions {
     const store = useEditorStore.getState()
     const model = getModel()
     const { x, y } = this.local(e)
+
+    if (e.pointerType === 'touch') {
+      this.touchPoints.set(e.pointerId, { x, y })
+      if (this.touchPoints.size >= 2) {
+        this.startPinch(e)
+        return
+      }
+      this.stopMomentum()
+    }
     store.closeContextMenu()
 
     // 编辑公式时，点击/拖选单元格插入引用，而不是提交编辑
@@ -235,7 +295,12 @@ export class EditorInteractions {
       return
     }
 
-    if (this.renderer.fillHandleAt(x, y) && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+    if (
+      this.renderer.fillHandleAt(x, y, e.pointerType === 'touch' ? TOUCH_FILL_RADIUS : 6) &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey
+    ) {
       this.drag = {
         kind: 'fill',
         pointerId: e.pointerId,
@@ -307,6 +372,34 @@ export class EditorInteractions {
           e.preventDefault()
           break
         }
+        if (e.pointerType === 'touch') {
+          // 触屏：单指拖动平移（带惯性），轻点选中，双击编辑，长按弹菜单（继续拖动则框选）。
+          // 单选延后到松手 / 长按，保证滑动浏览时不会误改当前选区。
+          if (e.shiftKey) model.setSelection(pos.r, pos.c, { extend: true })
+          else if (e.ctrlKey || e.metaKey) model.setSelection(pos.r, pos.c, { add: true })
+          this.drag = {
+            kind: 'pan',
+            pointerId: e.pointerId,
+            lastX: x,
+            lastY: y,
+            startX: x,
+            startY: y,
+            moved: false,
+            longPress: false,
+            velocityX: 0,
+            velocityY: 0,
+            lastT: performance.now(),
+            cell: pos,
+          }
+          this.canvas.setPointerCapture(e.pointerId)
+          const clientX = e.clientX
+          const clientY = e.clientY
+          this.longPressTimer = window.setTimeout(() => {
+            this.fireLongPress(e.pointerId, clientX, clientY)
+          }, LONG_PRESS_MS)
+          e.preventDefault()
+          break
+        }
         if (e.shiftKey) {
           model.setSelection(pos.r, pos.c, { extend: true })
         } else if (e.ctrlKey || e.metaKey) {
@@ -328,12 +421,28 @@ export class EditorInteractions {
     const { x, y } = this.local(e)
     const store = useEditorStore.getState()
     const model = getModel()
+
+    if (e.pointerType === 'touch') {
+      if (this.touchPoints.has(e.pointerId)) this.touchPoints.set(e.pointerId, { x, y })
+      if (this.pinch) {
+        this.updatePinch()
+        e.preventDefault()
+        return
+      }
+      if (this.drag?.kind === 'pan' && this.drag.pointerId === e.pointerId) {
+        this.updatePanDrag(e, x, y)
+        return
+      }
+    }
+
     if (this.renderer.altDown !== e.altKey) {
       this.renderer.altDown = e.altKey
       this.renderer.requestDraw()
     }
 
     if (!this.drag) {
+      // 触屏没有悬停状态，直接忽略（避免手指抬起后残留 hover 绘制）
+      if (e.pointerType === 'touch') return
       if (store.formatPainter) {
         const hit = this.renderer.hitTest(x, y)
         this.canvas.style.cursor = hit.kind === 'body' ? 'copy' : 'default'
@@ -495,6 +604,22 @@ export class EditorInteractions {
   }
 
   private handlePointerUp(e: PointerEvent): void {
+    if (e.pointerType === 'touch') {
+      this.touchPoints.delete(e.pointerId)
+      if (this.pinch) {
+        if (this.touchPoints.size < 2) {
+          this.pinch = null
+          if (this.touchPoints.size === 0) this.suppressClickUntil = performance.now() + 400
+        }
+        try {
+          this.canvas.releasePointerCapture(e.pointerId)
+        } catch {
+          // ignore
+        }
+        return
+      }
+    }
+    this.clearLongPress()
     const drag = this.drag
     this.drag = null
     this.pointer = null
@@ -505,6 +630,32 @@ export class EditorInteractions {
       this.canvas.releasePointerCapture(e.pointerId)
     } catch {
       // ignore
+    }
+    if (drag.kind === 'pan') {
+      if (e.type !== 'pointercancel') {
+        if (drag.longPress) this.suppressClickUntil = performance.now() + 400
+        if (drag.moved) {
+          this.startMomentum(drag.velocityX, drag.velocityY)
+        } else if (!drag.longPress) {
+          const model = getModel()
+          model.setSelection(drag.cell.r, drag.cell.c)
+          const now = performance.now()
+          const tap = this.lastTap
+          if (
+            tap &&
+            now - tap.t <= DOUBLE_TAP_MS &&
+            tap.r === drag.cell.r &&
+            tap.c === drag.cell.c
+          ) {
+            this.lastTap = null
+            store.startEdit(drag.cell.r, drag.cell.c)
+          } else {
+            this.lastTap = { t: now, r: drag.cell.r, c: drag.cell.c }
+          }
+        }
+      }
+      this.renderer.requestDraw()
+      return
     }
     if (drag.kind === 'fill') {
       this.renderer.fillPreview = null
@@ -537,6 +688,133 @@ export class EditorInteractions {
       store.finishRingLayout(getModel().primaryRange)
     }
     this.renderer.requestDraw()
+  }
+
+  private clearLongPress(): void {
+    if (this.longPressTimer) {
+      clearTimeout(this.longPressTimer)
+      this.longPressTimer = 0
+    }
+  }
+
+  /** 长按：选中单元格（按下时已选中）后弹出右键菜单；之后继续拖动会转为框选 */
+  private fireLongPress(pointerId: number, clientX: number, clientY: number): void {
+    this.longPressTimer = 0
+    const drag = this.drag
+    if (!drag || drag.kind !== 'pan' || drag.pointerId !== pointerId || drag.moved) return
+    drag.longPress = true
+    const model = getModel()
+    if (!model.isSelected(drag.cell.r, drag.cell.c)) {
+      model.setSelection(drag.cell.r, drag.cell.c)
+    }
+    this.renderer.requestDraw()
+    useEditorStore.getState().openContextMenu(clientX, clientY)
+  }
+
+  private startPinch(e: PointerEvent): void {
+    this.clearLongPress()
+    this.stopAutoScroll()
+    this.stopMomentum()
+    this.drag = null
+    this.pointer = null
+    this.lastTap = null
+    useEditorStore.getState().closeContextMenu()
+    const points = [...this.touchPoints.values()]
+    const dist = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y)
+    this.pinch = { startDist: Math.max(1, dist), startZoom: this.renderer.zoom }
+    try {
+      this.canvas.setPointerCapture(e.pointerId)
+    } catch {
+      // ignore
+    }
+    e.preventDefault()
+  }
+
+  private updatePinch(): void {
+    const pinch = this.pinch
+    if (!pinch || this.touchPoints.size < 2) return
+    const points = [...this.touchPoints.values()]
+    const a = points[0]
+    const b = points[1]
+    const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))
+    const midX = (a.x + b.x) / 2
+    const midY = (a.y + b.y) / 2
+    const nextZoom = clamp(pinch.startZoom * (dist / pinch.startDist), 0.5, 2)
+    useEditorStore.getState().zoomAt(nextZoom, midX, midY)
+  }
+
+  private updatePanDrag(e: PointerEvent, x: number, y: number): void {
+    const drag = this.drag
+    if (!drag || drag.kind !== 'pan' || drag.pointerId !== e.pointerId) return
+    const now = performance.now()
+    if (drag.longPress) {
+      // 长按菜单已弹出：继续拖动说明想框选，关闭菜单并延伸选区
+      const dist = Math.hypot(x - drag.startX, y - drag.startY)
+      if (dist <= TOUCH_SLOP) return
+      useEditorStore.getState().closeContextMenu()
+      this.drag = { kind: 'select', pointerId: e.pointerId }
+      this.pointer = { x, y }
+      this.updateDrag(x, y)
+      return
+    }
+    if (!drag.moved) {
+      if (Math.hypot(x - drag.startX, y - drag.startY) < TOUCH_SLOP) {
+        drag.lastX = x
+        drag.lastY = y
+        return
+      }
+      drag.moved = true
+      this.clearLongPress()
+      drag.lastX = x
+      drag.lastY = y
+      drag.lastT = now
+      e.preventDefault()
+      return
+    }
+    const dx = x - drag.lastX
+    const dy = y - drag.lastY
+    const dt = Math.max(1, now - drag.lastT)
+    drag.velocityX = drag.velocityX * 0.6 + (dx / dt) * 0.4
+    drag.velocityY = drag.velocityY * 0.6 + (dy / dt) * 0.4
+    drag.lastX = x
+    drag.lastY = y
+    drag.lastT = now
+    if (dx || dy) this.renderer.scrollBy(-dx, -dy)
+    e.preventDefault()
+  }
+
+  private startMomentum(vx: number, vy: number): void {
+    if (Math.hypot(vx, vy) < 0.08) return
+    this.stopMomentum()
+    this.momentumVX = vx
+    this.momentumVY = vy
+    let last = 0
+    const tick = (now: number) => {
+      this.momentumRaf = 0
+      if (this.drag || this.pinch || this.touchPoints.size > 0) return
+      const dt = last ? clamp(now - last, 1, 50) : 16.67
+      last = now
+      this.renderer.scrollBy(-this.momentumVX * dt, -this.momentumVY * dt)
+      const decay = Math.pow(MOMENTUM_FRICTION, dt / 16.67)
+      this.momentumVX *= decay
+      this.momentumVY *= decay
+      if (Math.hypot(this.momentumVX, this.momentumVY) < 0.02) {
+        this.momentumVX = 0
+        this.momentumVY = 0
+        return
+      }
+      this.momentumRaf = requestAnimationFrame(tick)
+    }
+    this.momentumRaf = requestAnimationFrame(tick)
+  }
+
+  private stopMomentum(): void {
+    if (this.momentumRaf) {
+      cancelAnimationFrame(this.momentumRaf)
+      this.momentumRaf = 0
+    }
+    this.momentumVX = 0
+    this.momentumVY = 0
   }
 
   private fillTarget(source: Range, r: number, c: number): Range | null {
@@ -681,6 +959,7 @@ export class EditorInteractions {
   private handleWheel(e: WheelEvent): void {
     const store = useEditorStore.getState()
     if (store.edit) return
+    this.stopMomentum()
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault()
       const delta = e.deltaY > 0 ? -0.1 : 0.1
